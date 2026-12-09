@@ -88,9 +88,9 @@ class HardwareManager:
             else ""
         )
         gripper_limits = hardware_data.get("gripper", {}).get("position_limits", {})
-        self.gripper_open_position = float(gripper_limits.get("open", 0.0))
+        self.gripper_calibrated_open_position = float(gripper_limits.get("open", 0.0))
         self.gripper_close_position = float(gripper_limits.get("close", 0.0))
-        self._configure_gripper_position_limits()
+        self._configure_gripper_position_limits(gripper_limits.get("max_open"))
         self._gripper_target_position: float | None = None
 
         self._gc_model = load_robot_model()
@@ -131,8 +131,8 @@ class HardwareManager:
             return ["finger_left", "finger_right"]
         return ["gripper_joint1", "gripper_joint2"]
 
-    def _configure_gripper_position_limits(self) -> None:
-        open_position = self.gripper_open_position
+    def _configure_gripper_position_limits(self, max_open: float | None = None) -> None:
+        open_position = self.gripper_calibrated_open_position
         close_position = self.gripper_close_position
         if not all(math.isfinite(v) for v in (open_position, close_position)):
             raise ValueError("gripper position_limits open/close must be finite")
@@ -140,8 +140,12 @@ class HardwareManager:
         if open_position == close_position:
             raise ValueError("gripper position_limits open and close must differ")
 
-        self._gripper_position_lower = min(open_position, close_position)
-        self._gripper_position_upper = max(open_position, close_position)
+        max_open = open_position if max_open is None else float(max_open)
+        if not min(open_position, close_position) <= max_open <= max(open_position, close_position):
+            raise ValueError("gripper max_open must be within the calibrated open/close range")
+        self.gripper_open_position = max_open
+        self._gripper_position_lower = min(max_open, close_position)
+        self._gripper_position_upper = max(max_open, close_position)
 
     def validate_gripper_position(self, position: float) -> float:
         target = float(position)
@@ -198,16 +202,15 @@ class HardwareManager:
     # ------------------------------------------------------------------
 
     @_locked
-    def connect(self) -> None:
+    def connect(self, *, enable: bool = True) -> None:
         if self._connected:
             return
         try:
             self._robot.connect()
-            if self.has_gripper:
-                self._gripper_target_position = self.get_gripper_state()[0]
-            self._start_endpos_loop()
+            if enable:
+                self._start_endpos_loop()
             self._connected = True
-            self._enabled = True
+            self._enabled = enable
         except Exception:
             self._control_output_enabled = False
             self._endpos_ctrl._running = False
@@ -221,6 +224,10 @@ class HardwareManager:
 
     def shutdown(self, disable_after_safe_home: bool = True) -> None:
         if not self._connected:
+            return
+        if not self._enabled:
+            self._robot.disconnect()
+            self._connected = False
             return
         if self._safety_latched:
             self.safety_stop()
@@ -245,8 +252,8 @@ class HardwareManager:
             self._control_output_enabled = False
             self.set_state_machine("IDLE")
 
-    def get_joint_state(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        return self._get_arm_state()
+    def get_joint_state(self, *, request_feedback: bool = True) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        return self._get_arm_state(request_feedback=request_feedback)
 
     def _get_arm_state(
         self,
@@ -737,6 +744,14 @@ class HardwareManager:
         self._start_endpos_loop(target)
 
     def _start_endpos_loop(self, target: np.ndarray | None = None) -> None:
+        if not self._enabled and self.has_gripper:
+            position = self.get_gripper_state()[0]
+            if not math.isfinite(position):
+                raise RuntimeError("invalid gripper feedback during enable")
+            self._gripper_target_position = float(np.clip(
+                position, self._gripper_position_lower, self._gripper_position_upper,
+            ))
+            self._endpos_ctrl.set_gripper_target(self._gripper_target_position)
         self._configure_groups_for_endpos()
         if target is None:
             self.hold_current_position()

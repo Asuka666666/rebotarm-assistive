@@ -30,6 +30,7 @@ def generate_launch_description():
             DeclareLaunchArgument("cmd_arbitration", default_value="reject"),
             DeclareLaunchArgument("arm_namespace", default_value="rebotarm"),
             DeclareLaunchArgument("disable_after_safe_home", default_value="true"),
+            DeclareLaunchArgument("start_enabled", default_value="true"),
             Node(
                 package="rebotarmcontroller",
                 executable="reBotArmController",
@@ -43,6 +44,7 @@ def generate_launch_description():
                         "joint_state_rate": joint_state_rate,
                         "cmd_arbitration": cmd_arbitration,
                         "arm_namespace": arm_namespace,
+                        "start_enabled": ParameterValue(LaunchConfiguration("start_enabled"), value_type=bool),
                         "disable_after_safe_home": ParameterValue(
                             disable_after_safe_home,
                             value_type=bool,

@@ -22,6 +22,8 @@ setup(
     entry_points={
         "console_scripts": [
             "palm_follow_node = rebotarm_vision.palm_follow_node:main",
+            "tabletop_detector_node = rebotarm_vision.tabletop_detector_node:main",
+            "tabletop_calibrate = rebotarm_vision.tabletop_calibrate:main",
             "vision_gesture_node = rebotarm_vision.vision_gesture_node:main",
         ],
     },

@@ -24,6 +24,10 @@ models:
         position_limits:
           open: -5.0
           close: 0.0
+          # Encoder reading at the maximum opening measured on this DM gripper.
+          max_open: -2.774280548095703
+          # Per-finger travel at max_open, estimated with the calibrated overhead camera.
+          max_open_finger_m: 0.048
       control:
         arm_control_mode: posvel
         mit_kp: [120.0, 120.0, 120.0, 18.0, 18.0, 18.0]

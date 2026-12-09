@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import rclpy
 import math
+from rcl_interfaces.msg import ParameterDescriptor
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
@@ -32,6 +33,7 @@ class reBotArmController(Node):
         self.declare_parameter("frame_id", "base_link")
         self.declare_parameter("ee_frame_id", "end_link")
         self.declare_parameter("disable_after_safe_home", True)
+        self.declare_parameter("start_enabled", True)
 
         hardware_config = self.get_parameter("hardware_config").value or None
         model = str(self.get_parameter("model").value or "")
@@ -56,7 +58,10 @@ class reBotArmController(Node):
             model=model,
             channel=channel,
         )
-        self.hardware.connect()
+        if self.hardware.has_gripper:
+            self.declare_parameter("gripper_max_open_position", self.hardware.gripper_open_position,
+                                   ParameterDescriptor(read_only=True), ignore_override=True)
+        self.hardware.connect(enable=self.get_parameter("start_enabled").value)
 
         self.joint_state_publisher = JointStatePublisher(
             self,

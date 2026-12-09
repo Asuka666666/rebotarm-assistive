@@ -6,11 +6,11 @@ from rebotarmcontroller.hardware_manager import HardwareManager
 
 class GripperPositionLimitTest(unittest.TestCase):
     @staticmethod
-    def _hardware(open_position, close_position):
+    def _hardware(open_position, close_position, max_open=None):
         hardware = object.__new__(HardwareManager)
-        hardware.gripper_open_position = float(open_position)
+        hardware.gripper_calibrated_open_position = float(open_position)
         hardware.gripper_close_position = float(close_position)
-        hardware._configure_gripper_position_limits()
+        hardware._configure_gripper_position_limits(max_open)
         return hardware
 
     def test_dm_limits_use_configured_range(self):
@@ -41,6 +41,34 @@ class GripperPositionLimitTest(unittest.TestCase):
         hardware = self._hardware(open_position=0.0, close_position=3.0)
 
         self.assertEqual(hardware.validate_gripper_position(1.5), 1.5)
+
+    def test_measured_open_limit_preserves_calibration_and_rejects_wider_targets(self):
+        measured = -2.774280548095703
+        hardware = self._hardware(open_position=-5.0, close_position=0.0, max_open=measured)
+
+        self.assertEqual(hardware.gripper_calibrated_open_position, -5.0)
+        self.assertEqual(hardware.gripper_open_position, measured)
+        self.assertEqual(hardware.validate_gripper_position(measured), measured)
+        with self.assertRaises(ValueError):
+            hardware.validate_gripper_position(-4.3)
+        with self.assertRaises(ValueError):
+            self._hardware(-5.0, 0.0, max_open=-5.1)
+
+    def test_connect_disabled_never_starts_control(self):
+        from threading import RLock
+        from unittest.mock import Mock
+
+        hardware = self._hardware(-5.0, 0.0)
+        hardware._robot = Mock()
+        hardware._cmd_lock = RLock()
+        hardware._start_endpos_loop = Mock()
+        hardware._connected = hardware._enabled = False
+        hardware.connect(enable=False)
+        self.assertTrue(hardware._connected)
+        self.assertFalse(hardware.enabled)
+        hardware._start_endpos_loop.assert_not_called()
+        hardware.shutdown()
+        hardware._robot.disconnect.assert_called_once()
 
     def test_invalid_limit_configuration_is_rejected(self):
         cases = (

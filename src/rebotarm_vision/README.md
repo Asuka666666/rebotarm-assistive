@@ -39,6 +39,56 @@ ros2 topic echo /rebotarm/gesture_cmd
 依赖：`pip install --user --break-system-packages "mediapipe==0.10.14" "numpy==1.26.4"`
 （numpy 必须保持 <2，否则破坏 ROS2/pinocchio）
 
+## 桌面杯子和托盘检测
+
+`tabletop_detector_node` 使用全局俯视相机。杯口通过霍夫圆生成候选，再用整圈弱暗边的分布筛选和细化。托盘通过 Canny 边缘、闭运算及轮廓筛选，结合外接矩形几何和金属表面的灰度范围。默认 `table_roi` 是当前相机中桌面所在的归一化图像矩形，两类目标均在这个区域搜索。
+
+在当前项目根目录启动。先关闭占用同一摄像头的普通视频预览。
+
+```bash
+source /opt/ros/jazzy/setup.bash
+source install/cup_transfer/local_setup.bash
+export ROS_DOMAIN_ID=213
+export ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
+ros2 run rebotarm_vision tabletop_detector_node --ros-args \
+  -p camera_device:=/dev/v4l/by-id/usb-JoyandAI_JYU2C-2083_JYU2C-2083-2602021-video-index0
+```
+
+预览中绿色标记杯口，蓝色标记托盘。按 `q` 或 `Esc` 退出，启动时添加 `-p show_preview:=false` 可关闭预览。ROS 2 话题 `/tabletop/detections` 每次输出源帧时间、图像尺寸和本帧目标，`center_px` 为像素中心，`bbox_px` 按 `[左, 上, 宽, 高]` 表示。检测器使用原始相机图像，输出像素坐标。换算到 `base_link` 需要镜头标定、相机相对桌面的位姿和目标高度。
+
+### 标定到机械臂坐标
+
+固定相机后，标定一次相机和桌面。接着杯和托盘可以移动，检测发布的是各帧实际测到的位置。先关闭同一相机的其他预览。
+
+1. 用棋盘格采集镜头内参。将示例中的 25 替换为棋盘格实测方格边长，`9 6` 是内角点数。让标定板覆盖中央和四周，并在各次拍摄之间改变板的倾斜和位置。
+
+   ```bash
+   ros2 run rebotarm_vision tabletop_calibrate intrinsics --device /dev/video2 \
+     --inner-corners 9 6 --square-mm 25 --output overhead-intrinsics.json
+   ```
+
+2. 在桌上贴四个定位点和一个独立验证点，标记点在工作区内分散布置。对于 600 mm 方桌和底座距近边 90 mm 的布局，可用下列示例，四个定位点均距两条相邻桌边 50 mm，验证点为桌面中心。按实际贴好的标记和底座坐标更新数值。底座与桌面齐平时 `table_z_m` 取零，单位为米。
+
+   ```json
+   {
+     "table_z_m": 0.0,
+     "fit_xy_m": [[-0.04, -0.25], [0.46, -0.25], [0.46, 0.25], [-0.04, 0.25]],
+     "verify_xy_m": [[0.21, 0.0]]
+   }
+   ```
+
+   保存为 `table-reference.json`。运行下列命令，然后按窗口提示点击实物标记，按 Enter 拟合并查看独立点的毫米误差。
+
+   ```bash
+   ros2 run rebotarm_vision tabletop_calibrate table --device /dev/video2 \
+     --intrinsics overhead-intrinsics.json --reference table-reference.json \
+     --output tabletop-calibration.json
+   ```
+
+3. 启动检测节点时追加 `-p calibration_file:="$(pwd)/tabletop-calibration.json"`。杯口平面的默认高度为 0.104 m，默认杯口直径为 0.075 m。普通模式用标定和杯口高度检查候选圆的实际直径。橙色标记模式用颜色确定搜索区域，再在杯口高度拟合有边缘支持的圆。换杯时以米为单位更新 `cup_rim_height_m` 和 `cup_rim_diameter_m`。测量托盘轮廓所在的盘沿离桌面高度后，以米为单位追加参数 `tray_rim_height_m`。标定尺寸与实际视频一致时，已配置高度的目标同时输出 `base_xyz_m`。输出 Z 对应被检测特征的高度。夹取与放置的 Z 仍由任务规划根据杯形、夹爪和盘底计算。
+
+使用橙色胶带包裹的透明杯时，追加 `-p use_orange_cup_marker:=true`。程序优先在橙色区域中拟合杯口椭圆，通过形状和尺寸筛掉小贴纸，颜色线索不足时继续搜索杯口边缘。
+
 ## 手掌位置跟随（DM 机械臂）
 
 复用摄像头和MediaPipe，单手张开3帧后开始跟随。

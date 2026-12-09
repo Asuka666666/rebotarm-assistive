@@ -14,6 +14,7 @@ from launch.event_handlers import OnProcessExit
 from launch.events import Shutdown
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 from launch_ros.substitutions import FindPackageShare
 from moveit_configs_utils import MoveItConfigsBuilder
 
@@ -66,6 +67,9 @@ def generate_launch_description():
             use_rviz_arg,
             arm_namespace_arg,
             model_arg,
+            DeclareLaunchArgument("joint_states_topic", default_value=["/", LaunchConfiguration("arm_namespace"), "/joint_states"]),
+            DeclareLaunchArgument("publish_state_tf", default_value="true"),
+            DeclareLaunchArgument("allow_trajectory_execution", default_value="true"),
             OpaqueFunction(function=_launch_setup),
         ]
     )
@@ -75,7 +79,7 @@ def _launch_setup(context, *args, **kwargs):
     del args, kwargs
     model = LaunchConfiguration("model").perform(context).strip().lower()
     is_rs = model == "rs"
-    arm_namespace = LaunchConfiguration("arm_namespace")
+    joint_states_topic = LaunchConfiguration("joint_states_topic")
 
     moveit_config = (
         MoveItConfigsBuilder("rebotarm", package_name="rebotarm_moveit_config")
@@ -110,8 +114,10 @@ def _launch_setup(context, *args, **kwargs):
         package="moveit_ros_move_group",
         executable="move_group",
         output="screen",
-        parameters=[moveit_params],
-        remappings=[("/joint_states", ["/", arm_namespace, "/joint_states"])],
+        parameters=[moveit_params, {"allow_trajectory_execution": ParameterValue(
+            LaunchConfiguration("allow_trajectory_execution"), value_type=bool,
+        )}],
+        remappings=[("/joint_states", joint_states_topic)],
     )
 
     rviz_config = PathJoinSubstitution(
@@ -129,7 +135,7 @@ def _launch_setup(context, *args, **kwargs):
         arguments=["-d", rviz_config],
         condition=IfCondition(LaunchConfiguration("use_rviz")),
         parameters=[moveit_params],
-        remappings=[("/joint_states", ["/", arm_namespace, "/joint_states"])],
+        remappings=[("/joint_states", joint_states_topic)],
     )
 
     static_tf_node = Node(
@@ -145,8 +151,9 @@ def _launch_setup(context, *args, **kwargs):
         executable="robot_state_publisher",
         name="robot_state_publisher",
         output="both",
+        condition=IfCondition(LaunchConfiguration("publish_state_tf")),
         parameters=[moveit_config.robot_description],
-        remappings=[("/joint_states", ["/", arm_namespace, "/joint_states"])],
+        remappings=[("/joint_states", joint_states_topic)],
     )
 
     return [

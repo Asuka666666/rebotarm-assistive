@@ -1,9 +1,11 @@
 #include <QApplication>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMessageBox>
 #include <QPushButton>
 #include <QTimer>
 #include <pluginlib/class_loader.hpp>
+#include <rviz_common/config.hpp>
 #include <rviz_common/panel.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <std_srvs/srv/trigger.hpp>
@@ -27,11 +29,90 @@ int main(int argc, char **argv) {
   auto panel = loader.createSharedInstance("rebotarm_rviz_panel/SafetyPanel");
   panel->resize(360, 500);
   panel->show();
+  if (qEnvironmentVariableIsSet("REBOTARM_TEST_CUP_PANEL")) {
+    rviz_common::Config config;
+    config.mapSetValue("Stop Only", "true");
+    config.mapSetValue("Arm Namespace", "cup_transfer");
+    panel->load(config);
+    auto cup_status = node->create_publisher<rebotarm_msgs::msg::ArmStatus>(
+      "/cup_transfer/arm_status", rclcpp::QoS(1).transient_local());
+    bool home_received = false;
+    int enable_requests = 0, disable_requests = 0;
+    auto cup_home = node->create_service<std_srvs::srv::Trigger>("/cup_transfer/home",
+      [&](std_srvs::srv::Trigger::Request::SharedPtr, std_srvs::srv::Trigger::Response::SharedPtr response) {
+        home_received = true;
+        response->success = true;
+      });
+    auto cup_enable = node->create_service<std_srvs::srv::Trigger>("/cup_transfer/enable",
+      [&](std_srvs::srv::Trigger::Request::SharedPtr, std_srvs::srv::Trigger::Response::SharedPtr response) {
+        ++enable_requests;
+        response->success = true;
+      });
+    auto cup_disable = node->create_service<std_srvs::srv::Trigger>("/cup_transfer/disable",
+      [&](std_srvs::srv::Trigger::Request::SharedPtr, std_srvs::srv::Trigger::Response::SharedPtr response) {
+        ++disable_requests;
+        response->success = true;
+      });
+    QPushButton *return_button = nullptr, *enable_button = nullptr, *disable_button = nullptr;
+    for (auto *button : panel->findChildren<QPushButton *>()) {
+      if (button->text() == QString::fromUtf8("归位")) return_button = button;
+      if (button->text() == QString::fromUtf8("电机使能")) enable_button = button;
+      if (button->text() == QString::fromUtf8("电机失能")) disable_button = button;
+    }
+    if (!return_button || !return_button->isVisible() || return_button->isEnabled() ||
+      !enable_button || enable_button->isVisible() || !disable_button || disable_button->isVisible()) return 2;
+    int ticks = 0;
+    int phase = 0;
+    auto confirm_disable = [&](QMessageBox::StandardButton choice) {
+      QTimer::singleShot(0, [&panel, choice]() {
+        if (auto *dialog = panel->findChild<QMessageBox *>()) dialog->button(choice)->click();
+      });
+      disable_button->click();
+    };
+    QTimer timer;
+    QObject::connect(&timer, &QTimer::timeout, [&]() {
+      rclcpp::spin_some(node);
+      rebotarm_msgs::msg::ArmStatus status;
+      status.mode = "hardware";
+      status.state_machine = phase == 0 ? "RUNNING" : "IDLE";
+      status.enabled = status.control_loop_active = enable_requests > disable_requests;
+      cup_status->publish(status);
+      if (phase == 0 && enable_button->isVisible()) {
+        if (enable_button->isEnabled() || disable_button->isEnabled()) { app.quit(); return; }
+        phase = 1;
+      }
+      if (phase == 1 && enable_button->isEnabled() && !disable_button->isEnabled() && !return_button->isEnabled()) {
+        phase = 2;
+        enable_button->click();
+      }
+      if (phase == 2 && disable_button->isEnabled() && !enable_button->isEnabled() && return_button->isEnabled()) {
+        timer.stop();
+        confirm_disable(QMessageBox::Cancel);
+        confirm_disable(QMessageBox::Yes);
+        phase = 3;
+        timer.start();
+      }
+      if (phase == 3 && enable_button->isEnabled() && !return_button->isEnabled()) {
+        phase = 4;
+        enable_button->click();
+      }
+      if (phase == 4 && return_button->isEnabled()) {
+        phase = 5;
+        return_button->click();
+      }
+      if (home_received || ++ticks > 300) app.quit();
+    });
+    timer.start(30);
+    app.exec();
+    panel.reset();
+    rclcpp::shutdown();
+    return home_received && enable_requests == 2 && disable_requests == 1 ? 0 : 1;
+  }
   QPushButton *home_button = nullptr, *stop_button = nullptr, *release_button = nullptr;
   for (auto button : panel->findChildren<QPushButton *>()) {
     if (button->text().contains(QString::fromUtf8("停止并"))) home_button = button;
     else if (button->text().contains(QString::fromUtf8("解除锁止"))) release_button = button;
-    else stop_button = button;
+    else if (button->text().contains(QString::fromUtf8("急停"))) stop_button = button;
   }
   if (!home_button || !stop_button || !release_button || release_button->isEnabled()) return 2;
   int ticks = 0;

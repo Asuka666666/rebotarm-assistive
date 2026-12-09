@@ -19,17 +19,31 @@ ARM_BODIES = ("base_link", *(f"link{i}" for i in range(1, 7)), "end_link",
 ARM_EFFORT = np.array([27, 27, 27, 7, 7, 7])
 ARM_KP = np.array([210, 260, 190, 110, 90, 75])
 ARM_KD = np.array([11, 14, 10, 6, 4, 3])
-TABLE_XY = (0.35, 0.0)
-TABLE_HALF = (0.23, 0.28)
-CUP_RADIUS = 0.027
-CUP_HEIGHT = 0.076
+TABLE_SIDE = 0.60
+BASE_EDGE_OFFSET = 0.09
+TABLE_XY = (TABLE_SIDE / 2 - BASE_EDGE_OFFSET, 0.0)
+TABLE_HALF = (TABLE_SIDE / 2, TABLE_SIDE / 2)
+TABLE_THICKNESS = 0.046
+TABLE_COLOR = (0.85, 0.87, 0.90, 1.0)
+OVERHEAD_CAMERA = "table_overhead"
+CAMERA_HEIGHT = 0.90
+CAMERA_VERTICAL_FOV = 45.0
+CUP_BOTTOM_RADIUS = 0.025
+CUP_RIM_RADIUS = 0.0375
+CUP_HEIGHT = 0.104
+CUP_BASE_THICKNESS = 0.004
+CUP_WALL_THICKNESS = 0.0025
 CUP_MASS = 0.058
 TRAY_HALF = (0.071, 0.064)
 TRAY_FLOOR = 0.008
-GRASP_HEIGHT = 0.047
+# Place the grasp center high enough for the gripper housing to clear the rim.
+GRASP_HEIGHT = 0.070
 OPEN = 0.043
 CLOSED = 0.015
 DT = 0.002
+# Convex MuJoCo contacts observed where MoveIt's DM meshes have clearance.
+HOME_SIM_CONTACT_DEPTH = 0.0035
+WRIST_SIM_CONTACT_DEPTH = 0.0005
 
 
 def _xml_numbers(values):
@@ -43,10 +57,54 @@ def _box(parent, name, position, half_size, **attributes):
     )
 
 
+def _add_cup(root, world, pick, support):
+    cup = ET.SubElement(world, "body", name="cup", pos=_xml_numbers((*pick, 0.0008)))
+    ET.SubElement(cup, "freejoint", name="cup_free")
+    base_mass = 0.018
+    half_base = CUP_BASE_THICKNESS / 2
+    ET.SubElement(
+        cup, "geom", name="cup_base", type="cylinder", pos=_xml_numbers((0, 0, half_base)),
+        size=_xml_numbers((CUP_BOTTOM_RADIUS, half_base)), mass=str(base_mass), **support,
+    )
+    # Each wall panel is convex. Together the rotating panels leave the cup hollow.
+    sides = 16
+    half_angle = math.pi / sides
+    vertices = []
+    lower_radius = CUP_BOTTOM_RADIUS + (CUP_RIM_RADIUS - CUP_BOTTOM_RADIUS) * CUP_BASE_THICKNESS / CUP_HEIGHT
+    for height, radius in ((CUP_BASE_THICKNESS, lower_radius), (CUP_HEIGHT, CUP_RIM_RADIUS)):
+        inner = radius - CUP_WALL_THICKNESS
+        for r, angle in ((radius, -half_angle), (radius, half_angle),
+                         (inner, half_angle), (inner, -half_angle)):
+            vertices.extend((r * math.cos(angle), r * math.sin(angle), height))
+    faces = [(0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7)]
+    for first in range(4):
+        second = (first + 1) % 4
+        faces.extend(((first, second, second + 4), (first, second + 4, first + 4)))
+    ET.SubElement(
+        root.find("asset"), "mesh", name="cup_panel", vertex=_xml_numbers(vertices),
+        face=" ".join(str(index) for triangle in faces for index in triangle),
+    )
+    wall_mass = (CUP_MASS - base_mass) / sides
+    for index in range(sides):
+        ET.SubElement(
+            cup, "geom", name=f"cup_wall_{index:02d}", type="mesh", mesh="cup_panel",
+            euler=_xml_numbers((0, 0, index * math.tau / sides)), mass=str(wall_mass), **support,
+        )
+
+
 def _add_scene(root, pick, tray):
     world = root.find("worldbody")
     support = {"friction": "0.75 0.012 0.001", "condim": "4"}
-    _box(world, "table", (*TABLE_XY, -0.023), (*TABLE_HALF, 0.023), **support)
+    half_thickness = TABLE_THICKNESS / 2
+    _box(world, "table", (*TABLE_XY, -half_thickness), (*TABLE_HALF, half_thickness),
+         rgba=_xml_numbers(TABLE_COLOR), **support)
+    # In MuJoCo a camera looks along its local -Z axis. The identity
+    # orientation gives a vertical view with the table centered.
+    ET.SubElement(
+        world, "camera", name=OVERHEAD_CAMERA, mode="fixed",
+        pos=_xml_numbers((*TABLE_XY, CAMERA_HEIGHT)), quat="1 0 0 0",
+        fovy=str(CAMERA_VERTICAL_FOV),
+    )
     tray_body = ET.SubElement(world, "body", name="tray", pos=_xml_numbers((*tray, 0)))
     _box(tray_body, "tray_floor", (0, 0, TRAY_FLOOR / 2), (*TRAY_HALF, TRAY_FLOOR / 2), **support)
     for sign, side in ((1, "positive"), (-1, "negative")):
@@ -59,24 +117,7 @@ def _add_scene(root, pick, tray):
             (TRAY_HALF[0], 0.003, 0.011), **support,
         )
 
-    cup = ET.SubElement(world, "body", name="cup", pos=_xml_numbers((*pick, 0.0008)))
-    ET.SubElement(cup, "freejoint", name="cup_free")
-    ET.SubElement(
-        cup, "geom", name="cup_base", type="cylinder", pos="0 0 0.002",
-        size=_xml_numbers((CUP_RADIUS - 0.0005, 0.002)), mass="0.018", **support,
-    )
-    sides = 16
-    thickness = 0.00125
-    radius = CUP_RADIUS - thickness
-    wall_mass = (CUP_MASS - 0.018) / sides
-    for index in range(sides):
-        angle = index * (2 * math.pi / sides)
-        _box(
-            cup, f"cup_wall_{index:02d}",
-            (radius * math.cos(angle), radius * math.sin(angle), (CUP_HEIGHT + 0.004) / 2),
-            (thickness, CUP_RADIUS * math.tan(math.pi / sides), (CUP_HEIGHT - 0.004) / 2),
-            euler=_xml_numbers((0, 0, angle)), mass=str(wall_mass), **support,
-        )
+    _add_cup(root, world, pick, support)
 
 
 def _dm_model(urdf_path, pick, tray):
@@ -150,14 +191,19 @@ class Phase:
     path: np.ndarray
     jaw_start: float
     jaw_end: float
+    times: np.ndarray | None = None
 
 
 class CupTransfer:
-    def __init__(self, urdf_path: Path, pick, tray):
+    def __init__(self, urdf_path: Path, pick, tray, *, local_plan=True, moveit_home=False, table_only=False):
         self.pick = np.array(pick, dtype=float)
         self.tray = np.array(tray, dtype=float)
         self._check_layout()
         self.model = _dm_model(urdf_path, self.pick, self.tray)
+        if table_only:
+            props = [i for i in range(self.model.ngeom) if self.model.geom(i).name.startswith(("cup_", "tray_"))]
+            self.model.geom_contype[props] = 0
+            self.model.geom_conaffinity[props] = 0
         self.data = mujoco.MjData(self.model)
         self.arm_qpos, self.arm_dofs = self._joint_addresses(ARM_JOINTS)
         self.finger_qpos, self.finger_dofs = self._joint_addresses(FINGERS)
@@ -165,17 +211,20 @@ class CupTransfer:
         self.cup_dof = self.model.joint("cup_free").dofadr[0]
         self.finger_ids = {self.model.body(f"{name}_link").id for name in FINGERS}
         self.arm_body_ids = {self.model.body(name).id for name in ARM_BODIES}
+        self.moveit_home = moveit_home
+        self.home_contact_bodies = frozenset(self.model.body(name).id for name in ("link2", "link4"))
+        self.wrist_contact_bodies = frozenset(self.model.body(name).id for name in ("link4", "link6"))
         self.tray_floor_id = self.model.geom("tray_floor").id
-        self.phases = self._plan()
+        self.phases = self._plan() if local_plan else (Phase("Ready", 1.0, np.zeros((1, 6)), OPEN, OPEN),)
         self.reset()
 
     def _check_layout(self):
-        for point, margin in ((self.pick, (CUP_RADIUS, CUP_RADIUS)), (self.tray, TRAY_HALF)):
+        for point, margin in ((self.pick, (CUP_RIM_RADIUS, CUP_RIM_RADIUS)), (self.tray, TRAY_HALF)):
             if point.shape != (2,) or not np.all(np.isfinite(point)):
                 raise ValueError("cup and tray positions must each contain two finite coordinates")
             if np.any(np.abs(point - TABLE_XY) + margin + 0.006 > TABLE_HALF):
                 raise ValueError("cup and tray must fit inside the table")
-        if np.all(np.abs(self.pick - self.tray) < np.array(TRAY_HALF) + CUP_RADIUS + 0.014):
+        if np.all(np.abs(self.pick - self.tray) < np.array(TRAY_HALF) + CUP_RIM_RADIUS + 0.014):
             raise ValueError("cup and tray starting areas overlap")
 
     def _joint_addresses(self, names):
@@ -199,7 +248,7 @@ class CupTransfer:
             raise ValueError(f"DM cannot reach the requested grasp pose {position.round(3).tolist()}")
         return result.x
 
-    def _plan(self):
+    def _grasp_waypoints(self, pitch=45.0, yaw=math.degrees(0.90), wrist_seed=None):
         ik_data = mujoco.MjData(self.model)
         ik_data.qpos[self.finger_qpos] = (OPEN, -OPEN)
         limits = np.array([self.model.joint(name).range for name in ARM_JOINTS])
@@ -208,10 +257,33 @@ class CupTransfer:
         pick_high = np.array((*self.pick, 0.195))
         place_high = np.array((*self.tray, 0.195))
         # Keep the jaw closing axis horizontal and angle the wrist above the table.
-        orientation = Rotation.from_euler("xyz", (0, math.pi / 4, 0.90)).as_matrix()
+        orientation = Rotation.from_euler("xyz", (0, pitch, yaw), degrees=True).as_matrix()
         seed = np.array((math.atan2(pick[1], pick[0]), -0.75, -0.95, 0, 0, 0))
+        if wrist_seed is not None:
+            seed = np.clip(wrist_seed, limits[:, 0], limits[:, 1])
         high_q = self._solve(pick_high, orientation, seed, ik_data, limits)
+        return (pick, place, pick_high, place_high, orientation, high_q, ik_data, limits)
 
+    def sweep_collision(self, path, data, *, environment_only=False):
+        for q in path:
+            data.qpos[self.arm_qpos] = q
+            mujoco.mj_fwdPosition(self.model, data)
+            if collision := self._contacts(data, environment_only=environment_only)[2]:
+                return collision
+        return None
+
+    def transit_is_clear(self, start, goal, data):
+        count = max(2, int(np.ceil(np.max(np.abs(goal - start)) / 0.02)) + 1)
+        return self.sweep_collision(np.linspace(start, goal, count), data) is None
+
+    def demo_start(self):
+        _, _, _, _, _, start, _, _ = self._grasp_waypoints()
+        # The folded zero pose intersects convex self-collision geometry in MuJoCo.
+        start[0] -= math.copysign(0.10, start[0])
+        return start
+
+    def _plan(self):
+        pick, place, pick_high, place_high, orientation, high_q, ik_data, limits = self._grasp_waypoints()
         def path(start, end, start_q):
             targets = [start_q]
             for xyz in np.linspace(start, end, 21)[1:]:
@@ -244,7 +316,8 @@ class CupTransfer:
     def reset(self):
         mujoco.mj_resetData(self.model, self.data)
         self.data.qpos[self.arm_qpos] = self.phases[0].path[0]
-        self.data.qpos[self.finger_qpos] = (OPEN, -OPEN)
+        opening = self.phases[0].jaw_start
+        self.data.qpos[self.finger_qpos] = (opening, -opening)
         mujoco.mj_forward(self.model, self.data)
         self.phase_index = 0
         self.phase_time = 0.0
@@ -256,7 +329,7 @@ class CupTransfer:
     def phase(self):
         return self.phases[self.phase_index].name
 
-    def _contacts(self, data):
+    def _contacts(self, data, *, environment_only=False):
         fingers = set()
         on_tray = False
         collision = None
@@ -271,6 +344,14 @@ class CupTransfer:
                 if bodies & self.finger_ids:
                     continue
             if bodies & self.arm_body_ids and collision is None:
+                if environment_only and bodies <= self.arm_body_ids:
+                    continue
+                if self.moveit_home and (
+                    (bodies == self.home_contact_bodies and contact.dist >= -HOME_SIM_CONTACT_DEPTH
+                     and np.max(np.abs(data.qpos[self.arm_qpos[2:4]])) <= 0.03)
+                    or (bodies == self.wrist_contact_bodies and contact.dist >= -WRIST_SIM_CONTACT_DEPTH)
+                ):
+                    continue
                 names = [self.model.geom(i).name or self.model.body(self.model.geom_bodyid[i]).name
                          for i in (first, second)]
                 collision = " / ".join(names)
@@ -285,9 +366,13 @@ class CupTransfer:
         path_progress = blend * (len(phase.path) - 1)
         interval = min(int(path_progress), len(phase.path) - 1)
         next_interval = min(interval + 1, len(phase.path) - 1)
-        q_target = phase.path[interval] + (path_progress - interval) * (
-            phase.path[next_interval] - phase.path[interval]
-        )
+        if phase.times is None:
+            q_target = phase.path[interval] + (path_progress - interval) * (
+                phase.path[next_interval] - phase.path[interval]
+            )
+        else:
+            # Match the physical trajectory controller's piecewise linear interpolation.
+            q_target = np.array([np.interp(self.phase_time, phase.times, axis) for axis in phase.path.T])
         jaw = phase.jaw_start + blend * (phase.jaw_end - phase.jaw_start)
         d = self.data
         arm_torque = (
@@ -320,7 +405,7 @@ class CupTransfer:
             self.result = "Failed: cup did not lift with the gripper"
         elif self.phase_index == len(self.phases) - 1:
             upright = cup_pose.xmat.reshape(3, 3)[2, 2] > 0.98
-            centered = np.all(np.abs(cup_pose.xpos[:2] - self.tray) < np.array(TRAY_HALF) - CUP_RADIUS)
+            centered = np.all(np.abs(cup_pose.xpos[:2] - self.tray) < np.array(TRAY_HALF) - CUP_BOTTOM_RADIUS)
             still = np.linalg.norm(d.qvel[self.cup_dof:self.cup_dof + 3]) < 0.005
             settled_rotation = np.linalg.norm(d.qvel[self.cup_dof + 3:self.cup_dof + 6]) < 0.10
             if upright and centered and still and settled_rotation and on_tray and not fingers:

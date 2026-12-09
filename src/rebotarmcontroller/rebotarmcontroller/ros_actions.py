@@ -193,8 +193,9 @@ class ArmActions:
                     target = q0 + (q1 - q0) * ratio
                     self._hardware.set_joint_position_target(target)
 
-                    positions = self._hardware.get_joint_positions()
-                    velocities = self._hardware.get_joint_velocities()
+                    # The state publisher polls hardware independently. Reuse the
+                    # latest motor replies here without sending another request round.
+                    positions, velocities, _ = self._hardware.get_joint_state(request_feedback=False)
                     feedback = FollowJointTrajectory.Feedback()
                     feedback.header.stamp = self._node.get_clock().now().to_msg()
                     feedback.joint_names = self._hardware.joint_names

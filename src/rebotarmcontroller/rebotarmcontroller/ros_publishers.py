@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rebotarm_msgs.msg import ArmStatus, JointMotorState
 from sensor_msgs.msg import JointState
@@ -57,10 +58,11 @@ class JointStatePublisher:
                 callback_group=node.reentrant_group,
             )
         period = 1.0 / max(float(rate_hz), 1.0)
+        self._feedback_group = MutuallyExclusiveCallbackGroup()
         self._timer = node.create_timer(
             period,
             self.publish,
-            callback_group=node.reentrant_group,
+            callback_group=self._feedback_group,
         )
         self.publish_status()
         self._status_timer = node.create_timer(
@@ -96,12 +98,12 @@ class JointStatePublisher:
             g_pos, g_vel, g_torque, g_status = self._hardware.get_gripper_state()
             ratio = _gripper_motor_to_joint_position(
                 float(g_pos),
-                self._hardware.gripper_open_position,
+                self._hardware.gripper_calibrated_open_position,
                 self._hardware.gripper_close_position,
             )
             next_ratio = _gripper_motor_to_joint_position(
                 float(g_pos + g_vel),
-                self._hardware.gripper_open_position,
+                self._hardware.gripper_calibrated_open_position,
                 self._hardware.gripper_close_position,
             )
             ratio_delta = next_ratio - ratio
