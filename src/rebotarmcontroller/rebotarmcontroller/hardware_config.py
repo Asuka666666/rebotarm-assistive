@@ -124,13 +124,44 @@ def _load_ros_hardware_config(
         merged["channel"] = channel
     # motorbridge may infer the transport from the device path. Keep stable
     # by-id/by-path names at the ROS boundary, but pass the tty node to the SDK.
-    device_channel = str(merged.get("channel", ""))
-    if model_name == "dm" and device_channel.startswith("/dev/"):
-        merged["channel"] = str(Path(device_channel).resolve())
+    device_channel = str(merged.get("channel", "")).strip()
+    if model_name == "dm":
+        if device_channel.lower() in ("", "auto") or (
+            device_channel.startswith("/dev/") and not Path(device_channel).exists()
+        ):
+            detected = _auto_detect_dm_channel()
+            if detected:
+                print(
+                    f"[reBotArmController] Auto-detected DM serial port: {detected}",
+                    flush=True,
+                )
+                device_channel = detected
+        if device_channel.startswith("/dev/"):
+            merged["channel"] = str(Path(device_channel).resolve())
+        elif device_channel:
+            merged["channel"] = device_channel
     _resolve_package_urdf(merged)
     _add_runtime_config(merged)
 
     return model_name, merged
+
+
+def _auto_detect_dm_channel() -> str | None:
+    """Locate the B601 DM USB-CDC serial port automatically across /dev/ttyACM* changes."""
+    by_id = Path("/dev/serial/by-id")
+    if by_id.is_dir():
+        entries = sorted(by_id.iterdir())
+        for preferred in ("hdsc", "damiao", "rebot", "cdc"):
+            for entry in entries:
+                if preferred in entry.name.lower() and entry.exists():
+                    return str(entry.resolve())
+        for entry in entries:
+            if entry.exists():
+                return str(entry.resolve())
+    acm_ports = sorted(Path("/dev").glob("ttyACM*"))
+    if acm_ports:
+        return str(acm_ports[0])
+    return None
 
 
 def _resolve_package_urdf(data: dict[str, Any]) -> None:

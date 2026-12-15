@@ -38,12 +38,12 @@ TRAY_HALF = (0.071, 0.064)
 TRAY_FLOOR = 0.008
 # Place the grasp center high enough for the gripper housing to clear the rim.
 GRASP_HEIGHT = 0.070
-OPEN = 0.043
+OPEN = 0.0475
 CLOSED = 0.015
 DT = 0.002
 # Convex MuJoCo contacts observed where MoveIt's DM meshes have clearance.
-HOME_SIM_CONTACT_DEPTH = 0.0035
-WRIST_SIM_CONTACT_DEPTH = 0.0005
+HOME_SIM_CONTACT_DEPTH = 0.015
+WRIST_SIM_CONTACT_DEPTH = 0.005
 
 
 def _xml_numbers(values):
@@ -57,8 +57,8 @@ def _box(parent, name, position, half_size, **attributes):
     )
 
 
-def _add_cup(root, world, pick, support):
-    cup = ET.SubElement(world, "body", name="cup", pos=_xml_numbers((*pick, 0.0008)))
+def _add_cup(root, world, pick, support, base_z=0.0):
+    cup = ET.SubElement(world, "body", name="cup", pos=_xml_numbers((*pick, base_z + 0.0008)))
     ET.SubElement(cup, "freejoint", name="cup_free")
     base_mass = 0.018
     half_base = CUP_BASE_THICKNESS / 2
@@ -92,7 +92,7 @@ def _add_cup(root, world, pick, support):
         )
 
 
-def _add_scene(root, pick, tray):
+def _add_scene(root, pick, tray, cup_base_z=0.0):
     world = root.find("worldbody")
     support = {"friction": "0.75 0.012 0.001", "condim": "4"}
     half_thickness = TABLE_THICKNESS / 2
@@ -117,10 +117,10 @@ def _add_scene(root, pick, tray):
             (TRAY_HALF[0], 0.003, 0.011), **support,
         )
 
-    _add_cup(root, world, pick, support)
+    _add_cup(root, world, pick, support, base_z=cup_base_z)
 
 
-def _dm_model(urdf_path, pick, tray):
+def _dm_model(urdf_path, pick, tray, cup_base_z=0.0):
     urdf = ET.parse(urdf_path).getroot()
     description_root = urdf_path.parents[3]
 
@@ -180,7 +180,7 @@ def _dm_model(urdf_path, pick, tray):
         ET.SubElement(contact, "exclude", body1=first, body2=second)
     end = root.find(".//body[@name='end_link']")
     ET.SubElement(end, "site", name="grasp_center", pos="-0.016 0 0", size="0.003")
-    _add_scene(root, pick, tray)
+    _add_scene(root, pick, tray, cup_base_z=cup_base_z)
     return mujoco.MjModel.from_xml_string(ET.tostring(root, encoding="unicode"))
 
 
@@ -194,16 +194,38 @@ class Phase:
     times: np.ndarray | None = None
 
 
+def point_inside_tray(xy, tray, *, margin=0.004):
+    """Return True if a cup centered at xy sits cleanly inside the tray walls."""
+    limit = np.array(TRAY_HALF) - CUP_BOTTOM_RADIUS - margin
+    return bool(np.all(np.abs(np.asarray(xy, dtype=float) - np.asarray(tray, dtype=float)) <= limit))
+
+
 class CupTransfer:
-    def __init__(self, urdf_path: Path, pick, tray, *, local_plan=True, moveit_home=False, table_only=False):
+    def __init__(self, urdf_path: Path, pick, tray, *, local_plan=True, moveit_home=False, table_only=False,
+                 target=None, place_on_tray=None, allow_pick_on_tray=False, hold_at_end=False):
         self.pick = np.array(pick, dtype=float)
         self.tray = np.array(tray, dtype=float)
+        self.target = self.tray.copy() if target is None else np.array(target, dtype=float)
+        self.pick_on_tray = bool(allow_pick_on_tray and point_inside_tray(self.pick, self.tray, margin=0.002))
+        if place_on_tray is None:
+            self.place_on_tray = bool(target is None or point_inside_tray(self.target, self.tray, margin=0.004))
+        else:
+            self.place_on_tray = bool(place_on_tray)
+        self.table_only = bool(table_only)
+        self.hold_at_end = bool(hold_at_end)
+        self.holding_at_mouth = False
         self._check_layout()
-        self.model = _dm_model(urdf_path, self.pick, self.tray)
+        self.model = _dm_model(urdf_path, self.pick, self.tray,
+                               cup_base_z=TRAY_FLOOR if self.pick_on_tray else 0.0)
         if table_only:
+            # Keep cup & tray supported by the table (bit 1) so the cup never falls through the floor
+            # during simulated homing, while arm links (bit 0) only check collisions against the table.
+            table_id = self.model.geom("table").id
+            self.model.geom_contype[table_id] = 3
+            self.model.geom_conaffinity[table_id] = 3
             props = [i for i in range(self.model.ngeom) if self.model.geom(i).name.startswith(("cup_", "tray_"))]
-            self.model.geom_contype[props] = 0
-            self.model.geom_conaffinity[props] = 0
+            self.model.geom_contype[props] = 2
+            self.model.geom_conaffinity[props] = 2
         self.data = mujoco.MjData(self.model)
         self.arm_qpos, self.arm_dofs = self._joint_addresses(ARM_JOINTS)
         self.finger_qpos, self.finger_dofs = self._joint_addresses(FINGERS)
@@ -219,13 +241,19 @@ class CupTransfer:
         self.reset()
 
     def _check_layout(self):
-        for point, margin in ((self.pick, (CUP_RIM_RADIUS, CUP_RIM_RADIUS)), (self.tray, TRAY_HALF)):
+        points = [(self.pick, (CUP_RIM_RADIUS, CUP_RIM_RADIUS)), (self.tray, TRAY_HALF)]
+        if not np.allclose(self.target, self.tray):
+            points.append((self.target, (CUP_RIM_RADIUS, CUP_RIM_RADIUS)))
+        for point, margin in points:
             if point.shape != (2,) or not np.all(np.isfinite(point)):
-                raise ValueError("cup and tray positions must each contain two finite coordinates")
+                raise ValueError("cup, tray and target positions must each contain two finite coordinates")
             if np.any(np.abs(point - TABLE_XY) + margin + 0.006 > TABLE_HALF):
-                raise ValueError("cup and tray must fit inside the table")
-        if np.all(np.abs(self.pick - self.tray) < np.array(TRAY_HALF) + CUP_RIM_RADIUS + 0.014):
+                raise ValueError("cup, tray and target must fit inside the table")
+        overlap_thresh = np.array(TRAY_HALF) + CUP_RIM_RADIUS + 0.014
+        if not self.pick_on_tray and np.all(np.abs(self.pick - self.tray) < overlap_thresh):
             raise ValueError("cup and tray starting areas overlap")
+        if not self.place_on_tray and np.all(np.abs(self.target - self.tray) < overlap_thresh):
+            raise ValueError("target placement overlaps tray edge")
 
     def _joint_addresses(self, names):
         return (
@@ -313,6 +341,32 @@ class CupTransfer:
             Phase("Settle", 1.0, retreat[-1:], OPEN, OPEN),
         )
 
+    def move_scene_objects(self, pick, tray, *, allow_pick_on_tray=False):
+        """Relocate cup and tray on the tabletop in-place without resetting arm joints."""
+        new_pick = np.array(pick, dtype=float)
+        new_tray = np.array(tray, dtype=float)
+        old_pick, old_tray, old_target = self.pick, self.tray, self.target
+        old_pick_on_tray, old_place_on_tray = self.pick_on_tray, self.place_on_tray
+        self.pick, self.tray, self.target = new_pick, new_tray, new_tray.copy()
+        self.pick_on_tray = bool(allow_pick_on_tray and point_inside_tray(new_pick, new_tray, margin=0.002))
+        self.place_on_tray = True
+        try:
+            self._check_layout()
+        except ValueError:
+            self.pick, self.tray, self.target = old_pick, old_tray, old_target
+            self.pick_on_tray, self.place_on_tray = old_pick_on_tray, old_place_on_tray
+            raise
+        cup_z = (TRAY_FLOOR if self.pick_on_tray else 0.0) + 0.0008
+        cup_qpos = int(self.model.joint("cup_free").qposadr[0])
+        self.data.qpos[cup_qpos:cup_qpos + 3] = (float(new_pick[0]), float(new_pick[1]), cup_z)
+        self.data.qpos[cup_qpos + 3:cup_qpos + 7] = (1.0, 0.0, 0.0, 0.0)
+        self.data.qvel[self.cup_dof:self.cup_dof + 6] = 0.0
+        self.model.body_pos[self.model.body("tray").id] = (float(new_tray[0]), float(new_tray[1]), 0.0)
+        mujoco.mj_forward(self.model, self.data)
+        self.result = None
+        self.peak_lift = 0.0
+        self.ever_grasped = False
+
     def reset(self):
         mujoco.mj_resetData(self.model, self.data)
         self.data.qpos[self.arm_qpos] = self.phases[0].path[0]
@@ -324,6 +378,57 @@ class CupTransfer:
         self.result = None
         self.peak_lift = 0.0
         self.ever_grasped = False
+        self.holding_at_mouth = False
+
+    def continue_phases(self, phases, *, target=None, place_on_tray=None, hold_at_end=False):
+        """Seamlessly continue from the current live MuJoCo state without resetting arm or cup."""
+        if target is not None:
+            self.target = np.array(target, dtype=float)
+        if place_on_tray is not None:
+            self.place_on_tray = bool(place_on_tray)
+        self.phases = tuple(phases)
+        self.phase_index = 0
+        self.phase_time = 0.0
+        self.result = None
+        self.hold_at_end = bool(hold_at_end)
+        self.holding_at_mouth = False
+
+    def preview_continuation(self, phases, *, target=None, place_on_tray=None):
+        """Dry-run continuation phases from the current live state without mutating self.data."""
+        saved_qpos = self.data.qpos.copy()
+        saved_qvel = self.data.qvel.copy()
+        saved_phases = self.phases
+        saved_idx = self.phase_index
+        saved_t = self.phase_time
+        saved_res = self.result
+        saved_hold = self.hold_at_end
+        saved_holding = self.holding_at_mouth
+        saved_target = self.target.copy()
+        saved_on_tray = self.place_on_tray
+        saved_peak = self.peak_lift
+        saved_grasped = self.ever_grasped
+        try:
+            self.continue_phases(phases, target=target, place_on_tray=place_on_tray, hold_at_end=False)
+            max_ticks = math.ceil(sum(p.seconds for p in self.phases) / DT) + 2 * len(self.phases)
+            for _ in range(max_ticks):
+                self.step()
+                if self.result:
+                    break
+            return self.result
+        finally:
+            self.data.qpos[:] = saved_qpos
+            self.data.qvel[:] = saved_qvel
+            mujoco.mj_forward(self.model, self.data)
+            self.phases = saved_phases
+            self.phase_index = saved_idx
+            self.phase_time = saved_t
+            self.result = saved_res
+            self.hold_at_end = saved_hold
+            self.holding_at_mouth = saved_holding
+            self.target = saved_target
+            self.place_on_tray = saved_on_tray
+            self.peak_lift = saved_peak
+            self.ever_grasped = saved_grasped
 
     @property
     def phase(self):
@@ -404,14 +509,33 @@ class CupTransfer:
         elif phase.name == "Lift" and (not self.ever_grasped or cup_pose.xpos[2] < 0.08):
             self.result = "Failed: cup did not lift with the gripper"
         elif self.phase_index == len(self.phases) - 1:
+            if self.table_only:
+                self.result = "Success: arm returned to home"
+                return
             upright = cup_pose.xmat.reshape(3, 3)[2, 2] > 0.98
-            centered = np.all(np.abs(cup_pose.xpos[:2] - self.tray) < np.array(TRAY_HALF) - CUP_BOTTOM_RADIUS)
+            if self.hold_at_end:
+                if not upright or len(fingers) != 2 or cup_pose.xpos[2] < 0.08:
+                    self.result = "Failed: cup was not held upright at mouth"
+                else:
+                    self.holding_at_mouth = True
+                    # Keep phase_time clamped at phase.seconds so PD control continues holding steadily.
+                    self.phase_time = phase.seconds
+                return
             still = np.linalg.norm(d.qvel[self.cup_dof:self.cup_dof + 3]) < 0.005
             settled_rotation = np.linalg.norm(d.qvel[self.cup_dof + 3:self.cup_dof + 6]) < 0.10
-            if upright and centered and still and settled_rotation and on_tray and not fingers:
-                self.result = "Success: cup upright and settled on the tray"
+            if self.place_on_tray:
+                centered = np.all(np.abs(cup_pose.xpos[:2] - self.tray) < np.array(TRAY_HALF) - CUP_BOTTOM_RADIUS)
+                if upright and centered and still and settled_rotation and on_tray and not fingers:
+                    self.result = "Success: cup upright and settled on the tray"
+                else:
+                    self.result = "Failed: cup did not settle upright inside the tray"
             else:
-                self.result = "Failed: cup did not settle upright inside the tray"
+                on_target = np.linalg.norm(cup_pose.xpos[:2] - self.target) < 0.030
+                on_table = cup_pose.xpos[2] < 0.012
+                if upright and on_target and on_table and still and settled_rotation and not fingers:
+                    self.result = "Success: cup upright and settled at target"
+                else:
+                    self.result = "Failed: cup did not settle upright at target"
         else:
             self.phase_index += 1
             self.phase_time = 0.0

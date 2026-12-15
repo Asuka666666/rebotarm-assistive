@@ -1,4 +1,6 @@
 #include <QApplication>
+#include <QComboBox>
+#include <QDoubleSpinBox>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
@@ -8,6 +10,8 @@
 #include <rviz_common/config.hpp>
 #include <rviz_common/panel.hpp>
 #include <rclcpp/rclcpp.hpp>
+#include <rcl_interfaces/srv/set_parameters.hpp>
+#include <std_msgs/msg/string.hpp>
 #include <std_srvs/srv/trigger.hpp>
 #include <rebotarm_msgs/msg/arm_status.hpp>
 #include <iostream>
@@ -36,8 +40,22 @@ int main(int argc, char **argv) {
     panel->load(config);
     auto cup_status = node->create_publisher<rebotarm_msgs::msg::ArmStatus>(
       "/cup_transfer/arm_status", rclcpp::QoS(1).transient_local());
+    auto cup_json_status = node->create_publisher<std_msgs::msg::String>(
+      "/cup_transfer/status", rclcpp::QoS(1).transient_local());
     bool home_received = false;
+    double last_pitch_param = -1.0;
     int enable_requests = 0, disable_requests = 0;
+    auto cup_params = node->create_service<rcl_interfaces::srv::SetParameters>(
+      "/cup_transfer/physics/set_parameters",
+      [&](rcl_interfaces::srv::SetParameters::Request::SharedPtr req,
+          rcl_interfaces::srv::SetParameters::Response::SharedPtr resp) {
+        for (const auto &p : req->parameters) {
+          if (p.name == "grasp_pitch_deg") last_pitch_param = p.value.double_value;
+          rcl_interfaces::msg::SetParametersResult r;
+          r.successful = true;
+          resp->results.push_back(r);
+        }
+      });
     auto cup_home = node->create_service<std_srvs::srv::Trigger>("/cup_transfer/home",
       [&](std_srvs::srv::Trigger::Request::SharedPtr, std_srvs::srv::Trigger::Response::SharedPtr response) {
         home_received = true;
@@ -61,6 +79,12 @@ int main(int argc, char **argv) {
     }
     if (!return_button || !return_button->isVisible() || return_button->isEnabled() ||
       !enable_button || enable_button->isVisible() || !disable_button || disable_button->isVisible()) return 2;
+    auto *pitch_mode = panel->findChild<QComboBox *>();
+    const auto spins = panel->findChildren<QDoubleSpinBox *>();
+    if (!pitch_mode || !pitch_mode->isVisible() || spins.size() < 3) return 2;
+    std_msgs::msg::String status_json;
+    status_json.data = R"({"grasp_pitch_mode":"auto","grasp_pitch_deg":0.0,"recommended_pitch_deg":55.0,"recommended_strategy":"斜上抓取","recommended_reason":"距底座 20 cm，25° 不可达，推荐 55° 斜上抓取","grasp_z_offset_m":0.045,"place_z_offset_m":0.053})";
+    cup_json_status->publish(status_json);
     int ticks = 0;
     int phase = 0;
     auto confirm_disable = [&](QMessageBox::StandardButton choice) {
@@ -97,16 +121,19 @@ int main(int argc, char **argv) {
         enable_button->click();
       }
       if (phase == 4 && return_button->isEnabled()) {
+        pitch_mode->setCurrentIndex(1);
+        spins[0]->setValue(60.0);
         phase = 5;
         return_button->click();
       }
-      if (home_received || ++ticks > 300) app.quit();
+      if (home_received && last_pitch_param == 60.0) app.quit();
+      if (++ticks > 300) app.quit();
     });
     timer.start(30);
     app.exec();
     panel.reset();
     rclcpp::shutdown();
-    return home_received && enable_requests == 2 && disable_requests == 1 ? 0 : 1;
+    return home_received && enable_requests == 2 && disable_requests == 1 && last_pitch_param == 60.0 ? 0 : 1;
   }
   QPushButton *home_button = nullptr, *stop_button = nullptr, *release_button = nullptr;
   for (auto button : panel->findChildren<QPushButton *>()) {

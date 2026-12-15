@@ -5,6 +5,10 @@ Panels:
     Class: rebotarm_rviz_panel/SafetyPanel
     Name: Sim and robot stop
     Stop Only: "true"
+  - Class: rebotarm_rviz_panel/CameraPanel
+    Name: 相机画面 (顶视 + 腕部)
+    Overhead Topic: /tabletop/annotated_image
+    Wrist Topic: /wrist/annotated_image
 Visualization Manager:
   Class: ""
   Displays:
@@ -52,6 +56,14 @@ Visualization Manager:
         Reliability Policy: Reliable
         Durability Policy: Transient Local
         Value: /cup_transfer/scene
+    - Class: rviz_default_plugins/InteractiveMarkers
+      Enable Transparency: true
+      Enabled: true
+      Interactive Markers Namespace: /cup_transfer/scene_controls
+      Name: Drag cup & tray (Sim)
+      Show Axes: false
+      Show Descriptions: false
+      Show Visual Aids: false
   Enabled: true
   Global Options:
     Background Color: 26; 36; 50
@@ -59,6 +71,8 @@ Visualization Manager:
     Frame Rate: 50
   Name: root
   Tools:
+    - Class: rviz_default_plugins/Interact
+      Hide Inactive Objects: false
     - Class: rviz_default_plugins/MoveCamera
     - Class: rviz_default_plugins/Select
     - Class: rviz_default_plugins/FocusCamera
@@ -85,5 +99,5 @@ Visualization Manager:
         X: 0.21
         Y: 0
 Window Geometry:
-  Height: 880
-  Width: 1320
+  Height: 900
+  Width: 1620

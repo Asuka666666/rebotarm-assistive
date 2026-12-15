@@ -348,3 +348,54 @@ def test_cup_collision_mesh_matches_measured_dimensions():
     rim = cup_points[np.isclose(cup_points[:, 2], 0.104)]
     assert len(rim) == 4
     assert np.max(np.linalg.norm(rim[:, :2], axis=1)) == pytest.approx(0.075 / 2)
+
+
+def test_recommend_grasp_pitch_switches_steep_for_close_cup():
+    pytest.importorskip("moveit_msgs.srv")
+    from rebotarm_assistive_sim.moveit_transfer import recommend_grasp_pitch
+
+    sim = CupTransfer(DM_URDF, PICK, TRAY, local_plan=False, moveit_home=True, table_only=True)
+    normal = recommend_grasp_pitch(sim, (0.35, -0.10), (0.35, 0.12), grasp_z_offset_m=0.045, place_z_offset_m=0.053,
+                                   prefer_side_push=True)
+    assert normal.pitch_deg == 25.0
+    assert normal.strategy == "水平侧推"
+
+    close = recommend_grasp_pitch(sim, (0.19, -0.06), (0.35, 0.12), grasp_z_offset_m=0.045, place_z_offset_m=0.053,
+                                  prefer_side_push=True)
+    assert close.pitch_deg is not None and close.pitch_deg >= 45.0
+    assert close.strategy == "斜上抓取"
+
+    very_close = recommend_grasp_pitch(sim, (0.15, -0.05), (0.35, 0.12), grasp_z_offset_m=0.0, place_z_offset_m=0.0,
+                                       prefer_side_push=False)
+    assert very_close.pitch_deg is not None and very_close.pitch_deg >= 55.0
+    assert very_close.strategy == "斜上抓取"
+
+    overhead = recommend_grasp_pitch(sim, PICK, TRAY, prefer_side_push=False)
+    assert overhead.pitch_deg == 45.0
+    assert overhead.strategy == "斜上抓取"
+
+
+def test_dynamic_transfer_parameters_update_and_validate():
+    pytest.importorskip("moveit_msgs.srv")
+    from rebotarm_assistive_sim.transfer_run import TransferRun
+
+    runner = object.__new__(TransferRun)
+    runner._recommend_cache = ("stale", None)
+    runner.node = SimpleNamespace(get_logger=lambda: SimpleNamespace(info=lambda *_: None))
+
+    res = runner._on_parameters([
+        SimpleNamespace(name="grasp_pitch_deg", value=55.0),
+        SimpleNamespace(name="grasp_z_offset_m", value=0.042),
+        SimpleNamespace(name="place_z_offset_m", value=0.050),
+    ])
+    assert res.successful
+    assert runner.grasp_pitch_deg == 55.0
+    assert runner.grasp_z_offset_m == pytest.approx(0.042)
+    assert runner.place_z_offset_m == pytest.approx(0.050)
+    assert runner._recommend_cache is None
+
+    assert runner._on_parameters([SimpleNamespace(name="grasp_pitch_deg", value=0.0)]).successful
+    assert runner.grasp_pitch_deg == 0.0
+    assert not runner._on_parameters([SimpleNamespace(name="grasp_pitch_deg", value=10.0)]).successful
+    assert not runner._on_parameters([SimpleNamespace(name="grasp_pitch_deg", value=85.0)]).successful
+    assert not runner._on_parameters([SimpleNamespace(name="grasp_z_offset_m", value=0.20)]).successful

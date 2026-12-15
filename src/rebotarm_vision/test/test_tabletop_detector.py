@@ -91,3 +91,26 @@ def test_calibrated_orange_fit_uses_lip_instead_of_offset_body():
         detections = detector.detect(frame)
         assert [d.label for d in detections] == ["cup"]
         np.testing.assert_allclose(detections[0].center_px, (x, y), atol=4)
+
+
+def test_tray_near_top_table_edge_is_detected_and_cable_arc_is_rejected():
+    detector = TabletopDetector()
+    # Tray placed very close to the top edge (y=24..184 in 1920x1080, inside top 2..17%)
+    frame = tabletop(tray=False)
+    cv2.rectangle(frame, (710, 24), (960, 184), (96, 96, 96), -1)
+    cv2.rectangle(frame, (728, 40), (942, 168), (136, 136, 136), -1)
+    cv2.rectangle(frame, (740, 48), (930, 86), (232, 232, 232), -1)
+    detections = {d.label: d for d in detector.detect(frame)}
+    assert "tray" in detections
+    np.testing.assert_allclose(detections["tray"].center_px, (835, 104), atol=6)
+
+    # Open black cable arc OR closed black wire loop on empty white tabletop should NOT be detected as a tray
+    cable_frame = tabletop(tray=False)
+    pts = np.array([[1060, 220], [1080, 390], [1240, 380], [1340, 340]], dtype=np.int32)
+    cv2.polylines(cable_frame, [pts], False, (25, 25, 25), 16, cv2.LINE_AA)
+    cv2.circle(cable_frame, (1180, 330), 26, (25, 25, 25), 12, cv2.LINE_AA)
+    assert [d.label for d in detector.detect(cable_frame) if d.label == "tray"] == []
+
+    closed_loop_frame = tabletop(tray=False)
+    cv2.rectangle(closed_loop_frame, (1040, 180), (1340, 380), (20, 20, 20), 14)
+    assert [d.label for d in detector.detect(closed_loop_frame) if d.label == "tray"] == []

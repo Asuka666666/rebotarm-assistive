@@ -2,4 +2,7 @@
   <class name="rebotarm_rviz_panel/SafetyPanel" type="rebotarm_rviz_panel::SafetyPanel" base_class_type="rviz_common::Panel">
     <description>Stop and slow home controls for reBotArm.</description>
   </class>
+  <class name="rebotarm_rviz_panel/CameraPanel" type="rebotarm_rviz_panel::CameraPanel" base_class_type="rviz_common::Panel">
+    <description>Live overhead and wrist camera feeds embedded in RViz.</description>
+  </class>
 </library>

@@ -17,5 +17,6 @@ setup(
         "rviz_subtitles = rebotarm_voice.rviz_subtitles:main",
         "download_model = rebotarm_voice.audio:download_model",
         "voice_control_node = rebotarm_voice.voice_control_node:main",
+        "assistive_voice_node = rebotarm_voice.assistive_voice_node:main",
     ]},
 )

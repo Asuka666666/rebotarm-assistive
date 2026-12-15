@@ -43,17 +43,32 @@ def select_camera(mode, device="", index=0):
     if mode not in {"real", "sim"}:
         raise ValueError("camera_mode must be manual, real or sim")
     candidates = {}
-    for path in sorted(Path("/dev/v4l/by-id").glob("*")):
-        is_realsense = "realsense" in path.name.lower()
-        if is_realsense != (mode == "real"):
+    search_dirs = [Path("/dev/v4l/by-id")]
+    if mode == "real":
+        search_dirs.append(Path("/dev/v4l/by-path"))
+    for directory in search_dirs:
+        if not directory.exists():
             continue
-        # Some RealSense depth interfaces advertise UYVY too. Formats alone
-        # cannot identify the RGB sensor; inspect the USB interface label.
-        if is_realsense and not realsense_rgb(path):
-            continue
-        resolved = path.resolve()
-        if resolved not in candidates and colour_capture(path):
-            candidates[resolved] = str(path)
+        for path in sorted(directory.glob("*")):
+            if directory.name == "by-id":
+                is_realsense = "realsense" in path.name.lower()
+            else:
+                name_file = Path("/sys/class/video4linux") / path.resolve().name / "name"
+                try:
+                    is_realsense = "realsense" in name_file.read_text().lower()
+                except OSError:
+                    is_realsense = False
+            if is_realsense != (mode == "real"):
+                continue
+            # Some RealSense depth interfaces advertise UYVY too. Formats alone
+            # cannot identify the RGB sensor; inspect the USB interface label.
+            if is_realsense and not realsense_rgb(path):
+                continue
+            resolved = path.resolve()
+            if resolved not in candidates and colour_capture(path):
+                candidates[resolved] = str(path)
+        if candidates:
+            break
     if len(candidates) != 1:
         raise RuntimeError(
             f"camera_mode={mode}: expected one colour camera, found {len(candidates)}: "

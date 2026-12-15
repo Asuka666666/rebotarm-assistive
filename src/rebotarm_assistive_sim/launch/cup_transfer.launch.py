@@ -32,6 +32,8 @@ def generate_launch_description():
         "'/", arm_namespace, "/safety_stop' if ", live, " else ''",
     ])
     camera = LaunchConfiguration("camera_device")
+    wrist_camera = LaunchConfiguration("wrist_camera_device")
+    wrist_ibvs = LaunchConfiguration("wrist_ibvs_calibration_file")
     return LaunchDescription([
         *[DeclareLaunchArgument(name, default_value=value, description="Coordinate in base_link, metres")
           for name, value in positions.items()],
@@ -46,12 +48,41 @@ def generate_launch_description():
         DeclareLaunchArgument("hardware_joint_states_topic", default_value=["/", arm_namespace, "/joint_states"],
                               description="JointState topic for the physical arm"),
         DeclareLaunchArgument("camera_device", default_value="", description="Optional overhead camera device"),
-        DeclareLaunchArgument("show_camera_preview", default_value=LaunchConfiguration("use_rviz"),
-                              description="Open the overhead camera preview when the detector is launched"),
+        DeclareLaunchArgument("show_camera_preview", default_value="false",
+                              description="Open separate OpenCV camera preview windows (disabled by default since RViz embeds both feeds)"),
         DeclareLaunchArgument("vision_topic", default_value=PythonExpression([
             "'/tabletop/detections' if '", execute, "'.lower() in ('true','1') or '", camera, "' else ''",
         ])),
         DeclareLaunchArgument("calibration_file", default_value="", description="Overhead camera tabletop calibration"),
+        DeclareLaunchArgument("aruco_layout_file", default_value="",
+                              description="Optional tabletop ArUco layout JSON for online overhead extrinsic updates"),
+        DeclareLaunchArgument("wrist_camera_device", default_value="",
+                              description="Optional wrist RGB camera device (e.g. RealSense D435i RGB /dev/v4l/by-path/...)"),
+        DeclareLaunchArgument("wrist_ibvs_calibration_file", default_value="",
+                              description="Optional wrist IBVS Jacobian calibration JSON for fine alignment"),
+        DeclareLaunchArgument("wrist_vision_topic", default_value=PythonExpression([
+            "'/wrist/detections' if bool('", wrist_camera, "') or bool('", wrist_ibvs, "') else ''",
+        ])),
+        DeclareLaunchArgument("grasp_pitch_deg", default_value="0.0",
+                              description="Grasp pitch angle in degrees (0=auto recommended, 20-75=manual)"),
+        DeclareLaunchArgument("grasp_z_offset_m", default_value="0.0",
+                              description="Vertical offset in metres added to grasp height (e.g. 0.010 for wrist camera droop)"),
+        DeclareLaunchArgument("place_z_offset_m", default_value="0.0",
+                              description="Vertical offset in metres added to tray release height (e.g. 0.028 for gentle drop)"),
+        DeclareLaunchArgument("grasp_radial_offset_m", default_value="0.0",
+                              description="Radial forward offset in metres along cup direction at grasp (+ = reach further forward)"),
+        DeclareLaunchArgument("motion_speed_scale", default_value="1.0",
+                              description="Arm motion speed multiplier (0.5 = 50% slow, 1.0 = default, 2.5 = 250% fast)"),
+        DeclareLaunchArgument("grasp_close_margin_m", default_value="0.008",
+                              description="Gripper per-jaw closing margin below cup nominal radius in metres"),
+        DeclareLaunchArgument("allow_soft_cup_grasp", default_value="false",
+                              description="Proceed to lift after reaching grasp target width even if flexible cup torque < 0.35 Nm"),
+        DeclareLaunchArgument("auto_home_after_transfer", default_value="true",
+                              description="Automatically return the physical arm to home after placing the cup on the tray"),
+        DeclareLaunchArgument("enable_voice", default_value="true",
+                              description="Launch offline English Whisper voice controller for cup transfer"),
+        DeclareLaunchArgument("voice_model_size", default_value="base",
+                              description="Offline faster-whisper model size (e.g. base, small)"),
         DeclareLaunchArgument("tray_rim_height_m", default_value="0.020"),
         GroupAction([IncludeLaunchDescription(
             PythonLaunchDescriptionSource(str(Path(get_package_share_directory("rebotarm_moveit_config"))
@@ -65,9 +96,20 @@ def generate_launch_description():
             package="rebotarm_vision", executable="tabletop_detector_node", output="screen",
             condition=IfCondition(PythonExpression(["bool('", camera, "')"])),
             parameters=[{"camera_device": camera, "calibration_file": LaunchConfiguration("calibration_file"),
+                         "aruco_layout_file": LaunchConfiguration("aruco_layout_file"),
                          "use_orange_cup_marker": True, "show_preview": ParameterValue(
                              LaunchConfiguration("show_camera_preview"), value_type=bool),
                          "tray_rim_height_m": ParameterValue(LaunchConfiguration("tray_rim_height_m"), value_type=float)}],
+        ),
+        Node(
+            package="rebotarm_vision", executable="wrist_detector_node", output="screen",
+            condition=IfCondition(PythonExpression(["bool('", wrist_camera, "')"])),
+            parameters=[{"camera_device": PythonExpression([
+                             "'' if '", wrist_camera, "'.lower() == 'auto' else '", wrist_camera, "'",
+                         ]),
+                         "ibvs_calibration_file": wrist_ibvs,
+                         "show_preview": ParameterValue(
+                             LaunchConfiguration("show_camera_preview"), value_type=bool)}],
         ),
         Node(
             package="rebotarm_assistive_sim", executable="cup_transfer",
@@ -82,6 +124,27 @@ def generate_launch_description():
                 "hardware_joint_states_topic": LaunchConfiguration("hardware_joint_states_topic"),
                 "arm_namespace": arm_namespace,
                 "vision_topic": ParameterValue(LaunchConfiguration("vision_topic"), value_type=str),
+                "wrist_vision_topic": ParameterValue(LaunchConfiguration("wrist_vision_topic"), value_type=str),
+                "wrist_ibvs_calibration_file": ParameterValue(wrist_ibvs, value_type=str),
+                "grasp_pitch_deg": ParameterValue(LaunchConfiguration("grasp_pitch_deg"), value_type=float),
+                "grasp_z_offset_m": ParameterValue(LaunchConfiguration("grasp_z_offset_m"), value_type=float),
+                "place_z_offset_m": ParameterValue(LaunchConfiguration("place_z_offset_m"), value_type=float),
+                "grasp_radial_offset_m": ParameterValue(LaunchConfiguration("grasp_radial_offset_m"), value_type=float),
+                "motion_speed_scale": ParameterValue(LaunchConfiguration("motion_speed_scale"), value_type=float),
+                "grasp_close_margin_m": ParameterValue(LaunchConfiguration("grasp_close_margin_m"), value_type=float),
+                "allow_soft_cup_grasp": ParameterValue(LaunchConfiguration("allow_soft_cup_grasp"), value_type=bool),
+                "auto_home_after_transfer": ParameterValue(LaunchConfiguration("auto_home_after_transfer"), value_type=bool),
+            }],
+        ),
+        Node(
+            package="rebotarm_voice", executable="assistive_voice_node",
+            namespace="cup_transfer", output="screen",
+            condition=IfCondition(LaunchConfiguration("enable_voice")),
+            parameters=[{
+                "cup_namespace": "cup_transfer",
+                "model_size": LaunchConfiguration("voice_model_size"),
+                "model_device": "cpu",
+                "compute_type": "int8",
             }],
         ),
         Node(

@@ -7,7 +7,7 @@ import cv2
 import numpy as np
 
 
-DEFAULT_TABLE_ROI = (0.235, 0.08, 0.76, 0.935)
+DEFAULT_TABLE_ROI = (0.16, 0.01, 0.82, 0.99)
 WORK_WIDTH = 960
 ANGLES = np.linspace(0, 2 * np.pi, 48, endpoint=False, dtype=np.float32)
 RIM_DIRECTIONS = np.array([np.cos(ANGLES), np.sin(ANGLES)])
@@ -29,7 +29,7 @@ class Detection:
 
 class TabletopDetector:
     def __init__(self, roi=DEFAULT_TABLE_ROI, *, calibration=None, cup_rim_height_m=0.104,
-                 cup_rim_diameter_m=0.075, use_orange_cup_marker=False):
+                 cup_rim_diameter_m=0.075, use_orange_cup_marker=False, exclude_robot_base=False):
         left, top, right, bottom = roi
         if not (0 <= left < right <= 1 and 0 <= top < bottom <= 1):
             raise ValueError("table_roi must be [left, top, right, bottom] in 0..1")
@@ -38,6 +38,7 @@ class TabletopDetector:
         self.cup_rim_height_m = cup_rim_height_m
         self.cup_rim_diameter_m = cup_rim_diameter_m
         self.use_orange_cup_marker = use_orange_cup_marker
+        self.exclude_robot_base = exclude_robot_base
         self._image_size = None
         self._last_rim = None
         self._tray_template = None
@@ -111,12 +112,16 @@ class TabletopDetector:
                 continue
             center, axes, angle = cv2.fitEllipse(contour)
             short, long = sorted(axes)
-            if not (48 * size <= short <= long <= 112 * size and long <= 1.35 * short):
+            max_axis = (155 if fit_rim else 112) * size
+            min_axis = (44 if fit_rim else 48) * size
+            max_aspect = 1.75 if fit_rim else 1.35
+            min_fill = 0.60 if fit_rim else 0.80
+            if not (min_axis <= short <= long <= max_axis and long <= max_aspect * short):
                 continue
             radius = np.sqrt(short * long) / 2
-            # The mouth has a filled, nearly elliptical orange region. A patch
-            # on the table or the narrower visible side of the cup does not.
-            if not 0.80 <= area / (np.pi * radius**2) <= 1.05:
+            # The mouth has a filled, nearly elliptical orange region. When fit_rim is active,
+            # allow a looser seed so orange reflections on the metal tray still reach rim fitting.
+            if not min_fill <= area / (np.pi * radius**2) <= 1.05:
                 continue
             if fit_rim:
                 cup = self._fit_orange_rim(hsv[:, :, 1], mask, center, offset, scale)
@@ -177,43 +182,81 @@ class TabletopDetector:
         return pixels[0] * scale - offset, pixels[1:] * scale - offset
 
     @staticmethod
-    def _tray(gray, color, size, tray_size_matches=None):
-        blur = cv2.GaussianBlur(gray, (5, 5), 0)
-        edge = cv2.Canny(blur, 16, 45, L2gradient=True)
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-        edge = cv2.morphologyEx(edge, cv2.MORPH_CLOSE, kernel)
+    def _tray_from_edges(blur, edge, saturation, size, tray_size_matches=None):
+        edge_dil = cv2.dilate(edge, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
+        table_bg = float(np.percentile(blur, 70))
         contours, _ = cv2.findContours(edge, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
-        saturation = cv2.cvtColor(color, cv2.COLOR_BGR2HSV)[:, :, 1]
         best = None
         best_score = 0.0
+        best_closed = False
         for contour in contours:
             area = cv2.contourArea(contour)
-            if not (2600 if tray_size_matches else 3000) * size**2 <= area <= 26000 * size**2:
+            if not (2400 if tray_size_matches else 2800) * size**2 <= area <= 26000 * size**2:
                 continue
             hull = cv2.convexHull(contour)
             rect = cv2.minAreaRect(hull)
             short, long = sorted(rect[1])
-            if not (48 * size <= short <= 145 * size and 70 * size <= long <= 195 * size):
+            if not (45 * size <= short <= 150 * size and 68 * size <= long <= 200 * size):
                 continue
             fill = area / (short * long)
-            if not (1.08 <= long / short <= 2.2 and 0.30 <= fill <= 0.99):
+            if not (1.06 <= long / short <= 2.3 and 0.30 <= fill <= 1.01):
+                continue
+            if tray_size_matches is not None and not tray_size_matches(rect):
                 continue
             hull_area = cv2.contourArea(hull)
             closed = fill >= 0.63 and area / hull_area >= 0.78
-            if not closed and (
-                tray_size_matches is None or hull_area / (short * long) < 0.76 or not tray_size_matches(rect)
-            ):
-                continue
-            mask = np.zeros_like(gray)
+            if not closed:
+                if tray_size_matches is None or hull_area / (short * long) < 0.76:
+                    continue
+                # Reject open cable/arm arcs whose convex hull bridges across empty tabletop.
+                perim_mask = np.zeros_like(blur)
+                cv2.polylines(perim_mask, [hull], True, 1, 2)
+                perim_px = int(np.count_nonzero(perim_mask))
+                if perim_px == 0:
+                    continue
+                edge_cov = float(np.count_nonzero((perim_mask > 0) & (edge_dil > 0))) / perim_px
+                if edge_cov < 0.72:
+                    continue
+            mask = np.zeros_like(blur)
             cv2.fillConvexPoly(mask, hull, 1)
             inside = mask.astype(bool)
             low, middle, high = np.percentile(blur[inside], [10, 50, 90])
-            if high - low < 48 or middle < 75 or high < 130 or np.median(saturation[inside]) > 60:
+            if high - low < 48 or middle < 75 or high < 130 or np.percentile(saturation[inside], 25) > 65:
                 continue
-            score = (fill if closed else 0.5 * hull_area / (short * long)) * (high - low) * np.sqrt(area)
-            if score > best_score:
+            # Reject closed black-cable / arm-border windows enclosing flat matte white tabletop:
+            # a real metal tray's eroded interior is either distinctly darker than the white tabletop
+            # or shows bright metallic reflection gradient (bright specular > tabletop + wide spread).
+            erode_k = max(7, int(round(short * 0.22)) | 1)
+            eroded = cv2.erode(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (erode_k, erode_k))).astype(bool)
+            if np.count_nonzero(eroded) >= 64:
+                in_p25, in_p50, in_p90 = np.percentile(blur[eroded], [25, 50, 90])
+                is_darker_basin = in_p50 < table_bg - 14.0
+                is_brighter_basin = in_p50 > table_bg + 18.0
+                is_specular_metal = (in_p90 >= table_bg + 15.0) and (in_p90 - in_p25 >= 45.0)
+                if not (is_darker_basin or is_brighter_basin or is_specular_metal):
+                    continue
+            score = (fill if closed else 0.35 * hull_area / (short * long)) * (high - low) * np.sqrt(area)
+            if (closed and not best_closed) or (closed == best_closed and score > best_score):
                 best_score = score
+                best_closed = closed
                 best = np.array(rect[0]), hull[:, 0, :]
+        return best, best_closed
+
+    @classmethod
+    def _tray(cls, gray, color, size, tray_size_matches=None):
+        blur = cv2.GaussianBlur(gray, (5, 5), 0)
+        saturation = cv2.cvtColor(color, cv2.COLOR_BGR2HSV)[:, :, 1]
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        edge_closed = cv2.morphologyEx(cv2.Canny(blur, 16, 45, L2gradient=True), cv2.MORPH_CLOSE, kernel)
+        best, is_closed = cls._tray_from_edges(blur, edge_closed, saturation, size, tray_size_matches)
+        if best is not None and is_closed:
+            return best
+        # Fallback without morphological closing and with a crisper edge threshold so a tray pressed
+        # flush against the black table border stays separated from the border contour.
+        edge_crisp = cv2.Canny(blur, 28, 75, L2gradient=True)
+        crisp_best, crisp_closed = cls._tray_from_edges(blur, edge_crisp, saturation, size, tray_size_matches)
+        if crisp_best is not None and (crisp_closed or best is None):
+            return crisp_best
         return best
 
     def _tray_size_matches(self, rect, *, offset, scale):
@@ -224,7 +267,16 @@ class TabletopDetector:
             return False
         edges = np.linalg.norm(points - np.roll(points, 1, axis=0), axis=1)
         short, long = sorted((edges[::2].mean(), edges[1::2].mean()))
-        return 0.085 <= short <= 0.155 and 0.11 <= long <= 0.18
+        if not (0.075 <= short <= 0.165 and 0.105 <= long <= 0.200):
+            return False
+        if self.exclude_robot_base:
+            cx, cy = points.mean(axis=0)
+            # Reject false contours sitting on top of the robot base / folded arm & cable loop.
+            if (cx < 0.11 and abs(cy) < 0.18) or float(np.hypot(cx, cy)) < 0.145:
+                return False
+            if not (-0.04 <= cx <= 0.51 and abs(cy) <= 0.31):
+                return False
+        return True
 
     def _track_tray(self, gray, size):
         if self._tray_template is None:

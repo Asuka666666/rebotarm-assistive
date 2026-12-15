@@ -13,7 +13,7 @@ models:
       name: reBotArm-B601-DM
       urdf_path: package://rebotarm_bringup/description/DM/urdf/ReBot_Arm_DM.urdf
       end_effector_frame: end_link
-      channel: /dev/ttyACM0
+      channel: auto
       rate: 500
       groups:
         arm:

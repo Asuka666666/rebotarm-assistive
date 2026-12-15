@@ -6,7 +6,7 @@
   <license>Apache-2.0</license>
   <buildtool_depend>ament_cmake</buildtool_depend>
   <depend>rviz_common</depend><depend>pluginlib</depend><depend>rclcpp</depend>
-  <depend>std_srvs</depend><depend>rebotarm_msgs</depend>
+  <depend>rcl_interfaces</depend><depend>std_msgs</depend><depend>std_srvs</depend><depend>sensor_msgs</depend><depend>rebotarm_msgs</depend>
   <build_depend>qtbase5-dev</build_depend>
   <export><build_type>ament_cmake</build_type></export>
 </package>
