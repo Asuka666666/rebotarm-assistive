@@ -77,3 +77,49 @@ def select_camera(mode, device="", index=0):
             "Auto real mode selects RealSense; sim mode selects other webcams."
         )
     return next(iter(candidates.values()))
+
+
+def find_user_camera(device=""):
+    """Select the user-facing webcam without colliding with overhead (JYU2C) or wrist (RealSense) cameras."""
+    dev = str(device or "").strip()
+    if dev:
+        return int(dev) if dev.isdecimal() else dev
+
+    candidates = {}
+    for directory in (Path("/dev/v4l/by-id"), Path("/dev/v4l/by-path")):
+        if not directory.exists():
+            continue
+        for path in sorted(directory.glob("*")):
+            name_l = path.name.lower()
+            try:
+                sys_name = (
+                    Path("/sys/class/video4linux") / path.resolve().name / "name"
+                ).read_text().lower()
+            except OSError:
+                sys_name = ""
+            combined = f"{name_l} {sys_name}"
+            if "realsense" in combined or "jyu2c" in combined:
+                continue
+            resolved = path.resolve()
+            if resolved not in candidates and colour_capture(path):
+                candidates[resolved] = str(path)
+        if candidates:
+            break
+
+    if candidates:
+        return next(iter(candidates.values()))
+
+    # Fallback: scan /dev/video* excluding RealSense and JYU2C
+    for path in sorted(Path("/dev").glob("video*")):
+        try:
+            sys_name = (
+                Path("/sys/class/video4linux") / path.name / "name"
+            ).read_text().lower()
+        except OSError:
+            sys_name = ""
+        if "realsense" in sys_name or "jyu2c" in sys_name:
+            continue
+        if colour_capture(path):
+            return str(path)
+
+    return ""

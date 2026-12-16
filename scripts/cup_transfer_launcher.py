@@ -21,10 +21,82 @@ import rclpy
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile
+from rebotarm_msgs.msg import ArmStatus
 from std_srvs.srv import Trigger
 
 
 PROJECT_DIR = Path("/home/syh/project")
+
+
+def _driver_pid_file() -> Path:
+    domain = os.environ.get("ROS_DOMAIN_ID", "0").strip() or "0"
+    return Path(f"/tmp/rebotarm_driver_domain_{domain}.pid")
+
+
+def _kill_pid_group(pid: int, *, wait_sec: float = 2.5):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return
+    except Exception:
+        return
+    try:
+        pgid = os.getpgid(pid)
+    except Exception:
+        pgid = None
+    for sig, timeout in ((signal.SIGINT, wait_sec), (signal.SIGTERM, 1.5), (signal.SIGKILL, 1.0)):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        try:
+            if pgid is not None:
+                os.killpg(pgid, sig)
+            else:
+                os.kill(pid, sig)
+        except Exception:
+            try:
+                os.kill(pid, sig)
+            except Exception:
+                pass
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.1)
+
+
+def _stop_driver_by_pid_file():
+    pid_path = _driver_pid_file()
+    if not pid_path.exists():
+        return
+    try:
+        old_pid = int(pid_path.read_text(encoding="utf-8").strip())
+    except Exception:
+        old_pid = None
+    if old_pid:
+        _kill_pid_group(old_pid, wait_sec=2.0)
+    try:
+        pid_path.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def _stop_any_rebotarm_driver():
+    """Terminate any orphaned reBotArmController / driver.launch.py left over from earlier sessions."""
+    _stop_driver_by_pid_file()
+    for pattern in ("rebotarm_bringup driver.launch.py", "reBotArmController"):
+        try:
+            res = subprocess.run(["pgrep", "-f", pattern], capture_output=True, text=True, timeout=2.0)
+            for line in res.stdout.splitlines():
+                pid = int(line.strip())
+                if pid != os.getpid():
+                    _kill_pid_group(pid, wait_sec=2.0)
+        except Exception:
+            pass
 
 
 def find_overhead_camera() -> str:
@@ -48,9 +120,17 @@ class CupTransferSupervisor(Node):
         self.should_exit = threading.Event()
         self.launch_proc: subprocess.Popen | None = None
         self.driver_proc: subprocess.Popen | None = None
+        self.driver_arm_status: ArmStatus | None = None
 
         cb = ReentrantCallbackGroup()
         self.stop_client = self.create_client(Trigger, "/cup_transfer/safety_stop", callback_group=cb)
+        self.create_subscription(
+            ArmStatus,
+            "/rebotarm/arm_status",
+            self._on_driver_status,
+            QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL),
+            callback_group=cb,
+        )
         self.create_service(Trigger, "/cup_transfer/connect_hardware", self._srv_connect_hw, callback_group=cb)
         self.create_service(Trigger, "/cup_transfer/connect_hardware_dual", self._srv_connect_hw_dual, callback_group=cb)
         self.create_service(Trigger, "/cup_transfer/connect_hardware_overhead", self._srv_connect_hw_overhead, callback_group=cb)
@@ -94,6 +174,9 @@ class CupTransferSupervisor(Node):
             while proc.poll() is None and time.monotonic() < deadline:
                 time.sleep(0.1)
 
+    def _on_driver_status(self, msg: ArmStatus):
+        self.driver_arm_status = msg
+
     def _controller_online(self) -> bool:
         try:
             nodes = self.get_node_names()
@@ -103,8 +186,17 @@ class CupTransferSupervisor(Node):
 
     def _ensure_driver(self) -> tuple[bool, str]:
         if self._controller_online():
-            print("[reBotArm] 检测到 /reBotArmController 已在运行，直接复用。", flush=True)
-            return True, "复用已有真机驱动"
+            state = (self.driver_arm_status.state_machine if self.driver_arm_status is not None else "")
+            if state == "SAFETY_FAULT":
+                print("[reBotArm] 检测到已有 /reBotArmController 处于故障态 (SAFETY_FAULT)，正在自动重启真机驱动...", flush=True)
+                self._terminate_proc(self.driver_proc, wait_sec=2.5)
+                self.driver_proc = None
+                _stop_any_rebotarm_driver()
+                self.driver_arm_status = None
+                time.sleep(0.5)
+            else:
+                print("[reBotArm] 检测到 /reBotArmController 已在运行且状态正常，直接复用。", flush=True)
+                return True, "复用已有真机驱动"
         print("[reBotArm] 正在自动识别串口并启动 B601 DM 真机驱动...", flush=True)
         proc = subprocess.Popen(
             ["ros2", "launch", "rebotarm_bringup", "driver.launch.py"],
@@ -112,15 +204,21 @@ class CupTransferSupervisor(Node):
             start_new_session=True,
         )
         self.driver_proc = proc
+        try:
+            _driver_pid_file().write_text(str(proc.pid), encoding="utf-8")
+        except Exception:
+            pass
         for _ in range(30):
             if proc.poll() is not None:
                 self.driver_proc = None
+                _driver_pid_file().unlink(missing_ok=True)
                 return False, "真机驱动启动失败，请检查机械臂 24V 电源与 USB 串口连接。"
             if self._controller_online():
                 return True, "真机驱动已上线"
             time.sleep(0.5)
         self._terminate_proc(proc, wait_sec=3.0)
         self.driver_proc = None
+        _driver_pid_file().unlink(missing_ok=True)
         return False, "等待真机驱动 /reBotArmController 超时，请检查电源与 USB 串口。"
 
     def _launch_args_for(self, target: str, overhead_cam: str = "") -> list[str]:
@@ -152,6 +250,11 @@ class CupTransferSupervisor(Node):
                     "grasp_z_offset_m:=0.045",
                     "place_z_offset_m:=0.047",
                 ]
+                steep_cal = PROJECT_DIR / "build/wrist-ibvs-calibration-45.json"
+                if steep_cal.is_file():
+                    args.append(f"wrist_ibvs_steep_calibration_file:={steep_cal}")
+                wrist_ext = PROJECT_DIR / "build/wrist-camera-extrinsics.json"
+                args.append(f"wrist_extrinsics_file:={wrist_ext}")
         return args + self.extra_args
 
     def _spawn_cup_transfer(self, target: str, overhead_cam: str = ""):
@@ -185,6 +288,7 @@ class CupTransferSupervisor(Node):
         if stop_driver:
             self._terminate_proc(self.driver_proc, wait_sec=2.5)
             self.driver_proc = None
+            _stop_driver_by_pid_file()
 
     def switch_to_simulation(self) -> tuple[bool, str]:
         with self.lock:
@@ -329,6 +433,7 @@ def _pid_file() -> Path:
 def _stop_previous_instance():
     pid_path = _pid_file()
     if not pid_path.exists():
+        _stop_driver_by_pid_file()
         return
     try:
         old_pid = int(pid_path.read_text(encoding="utf-8").strip())
@@ -350,6 +455,7 @@ def _stop_previous_instance():
             pass
         except Exception:
             pass
+    _stop_driver_by_pid_file()
 
 
 def main():
@@ -395,6 +501,7 @@ def main():
                 pid_path.unlink()
         except Exception:
             pass
+    _stop_driver_by_pid_file()
 
 
 if __name__ == "__main__":

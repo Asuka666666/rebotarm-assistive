@@ -28,6 +28,7 @@ setup(
             "wrist_detector_node = rebotarm_vision.wrist_detector_node:main",
             "wrist_ibvs_calibrate = rebotarm_vision.wrist_ibvs_calibrate:main",
             "vision_gesture_node = rebotarm_vision.vision_gesture_node:main",
+            "assistive_vision_node = rebotarm_vision.assistive_vision_node:main",
         ],
     },
 )

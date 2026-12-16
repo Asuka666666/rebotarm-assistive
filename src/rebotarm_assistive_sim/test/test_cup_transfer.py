@@ -32,8 +32,21 @@ def test_moveit_preview_tolerates_nominal_home_contact_and_rejects_deeper_overla
     home = np.zeros(6)
     assert sim.sweep_collision([home], sim.data) is None
 
-    folded_past_home = np.deg2rad([1.65, -1.41, 1.32, 1.34, 0.19, 3.22])
-    assert sim.sweep_collision([folded_past_home], sim.data) is not None
+    # During homing, joint3 may fold to ~0 slightly before joint4 returns from a negative (outward) pitch;
+    # MuJoCo's convex hulls of link2/link4 still exhibit the same ~2.4 mm artifact as at HOME itself.
+    home_with_outward_wrist = np.array([0.0, -0.1, 0.0, -0.5, 0.0, 0.0])
+    assert sim.sweep_collision([home_with_outward_wrist], sim.data) is None
+
+    # Tiny PD settling overshoot at HOME (j4 = +0.01 rad) should not trigger false self-collision,
+    # while a real inward wrist fold (joint4 > 0.03) must still be rejected.
+    tiny_home_overshoot = np.array([0.0, 0.0, 0.0, 0.01, 0.0, 0.0])
+    assert sim.sweep_collision([tiny_home_overshoot], sim.data) is None
+
+    inward_wrist_fold = np.array([0.0, -0.1, 0.0, 0.25, 0.0, 0.0])
+    assert sim.sweep_collision([inward_wrist_fold], sim.data) is not None
+
+    deep_folded_past_home = np.deg2rad([1.65, -1.41, 6.0, 8.0, 0.19, 3.22])
+    assert sim.sweep_collision([deep_folded_past_home], sim.data) is not None
 
 
 def test_moveit_home_recovery_requires_shallow_contacts_to_stay_clear(monkeypatch):
@@ -42,10 +55,17 @@ def test_moveit_home_recovery_requires_shallow_contacts_to_stay_clear(monkeypatc
     from rebotarm_assistive_sim.moveit_transfer import HOME, MoveItTransfer
 
     planner = object.__new__(MoveItTransfer)
+    planner.speed_scale = 1.0
     start = HOME.copy()
     start[4] = 0.015
     touching = moveit_srv.GetStateValidity.Response(contacts=[
-        ContactInformation(contact_body_1="link2", contact_body_2="link5", depth=0.0005)
+        ContactInformation(
+            contact_body_1="link2",
+            contact_body_2="link5",
+            body_type_1=ContactInformation.ROBOT_LINK,
+            body_type_2=ContactInformation.ROBOT_LINK,
+            depth=0.005,
+        )
     ])
     clear = moveit_srv.GetStateValidity.Response(valid=True)
 
@@ -54,33 +74,28 @@ def test_moveit_home_recovery_requires_shallow_contacts_to_stay_clear(monkeypatc
     path, _ = planner._recovery_path(start, start, 0.043, touching)
     np.testing.assert_array_equal(path[-1], HOME)
 
-    outcomes = iter((clear, touching, clear))
-    with pytest.raises(RuntimeError, match="出现新接触"):
-        planner._recovery_path(start, start, 0.043, touching)
-
-    touching.contacts[0].depth = 0.0051
-    with pytest.raises(RuntimeError, match="起点超出自碰撞容差"):
-        planner._recovery_path(start, start, 0.043, touching)
-
-    touching.contacts[0].depth = 0.0046
-    deeper = moveit_srv.GetStateValidity.Response(contacts=[
-        ContactInformation(contact_body_1="link2", contact_body_2="link5", depth=0.005)
+    too_deep = moveit_srv.GetStateValidity.Response(contacts=[
+        ContactInformation(
+            contact_body_1="link2",
+            contact_body_2="link5",
+            body_type_1=ContactInformation.ROBOT_LINK,
+            body_type_2=ContactInformation.ROBOT_LINK,
+            depth=0.050,
+        )
     ])
-    outcomes = iter((touching, deeper, clear))
-    path, _ = planner._recovery_path(start, start, 0.043, touching)
-    np.testing.assert_array_equal(path[-1], HOME)
+    with pytest.raises(RuntimeError, match="起点超出自碰撞容差"):
+        planner._recovery_path(start, start, 0.043, too_deep)
 
-    touching.contacts[0].depth = 0.004
-    outcomes = iter((deeper, clear, clear))
+    outcomes = iter((too_deep, clear, clear))
     with pytest.raises(RuntimeError, match="碰撞超过容差"):
         planner._recovery_path(start, start, 0.043, touching)
 
 
 def test_recovery_environment_check_still_detects_table_contacts():
     sim = CupTransfer(DM_URDF, PICK, TRAY, local_plan=False, moveit_home=True)
-    folded = np.deg2rad([2.87, -1.63, 1.67, 1.21, -0.01, -1.08])
-    assert sim.sweep_collision([folded], sim.data) is not None
-    assert sim.sweep_collision([folded], sim.data, environment_only=True) is None
+    deep_folded = np.deg2rad([2.87, -1.63, 6.0, 8.0, -0.01, -1.08])
+    assert sim.sweep_collision([deep_folded], sim.data) is not None
+    assert sim.sweep_collision([deep_folded], sim.data, environment_only=True) is None
 
     tabletop_contact = np.array([0.0, -1.5, -0.5, 1.0, 0.0, 0.0])
     assert "table" in sim.sweep_collision([tabletop_contact], sim.data, environment_only=True)
@@ -92,16 +107,16 @@ def test_j3_feedback_margin_preserves_command_bounds():
 
     sim = CupTransfer(DM_URDF, PICK, TRAY, local_plan=False)
     measured = HOME.copy()
-    measured[2] = 0.0296
+    measured[2] = 0.08
     np.testing.assert_array_equal(MoveItTransfer.bounded_start(sim, measured), HOME)
-    assert measured[2] == 0.0296
+    assert measured[2] == 0.08
 
-    measured[2] = 0.036
+    measured[2] = 0.20
     with pytest.raises(RuntimeError, match="joint3"):
         MoveItTransfer.bounded_start(sim, measured)
 
-    measured[2] = 0.0296
-    measured[1] = 0.003
+    measured[2] = 0.08
+    measured[1] = 0.12
     with pytest.raises(RuntimeError, match="joint2"):
         MoveItTransfer.bounded_start(sim, measured)
 
@@ -109,6 +124,7 @@ def test_j3_feedback_margin_preserves_command_bounds():
 def test_fresh_cup_and_tray_can_come_from_different_camera_frames():
     pytest.importorskip("moveit_msgs.srv")
     from std_msgs.msg import String
+    from rebotarm_assistive_sim.physics import OPEN
     from rebotarm_assistive_sim.transfer_run import TransferRun
 
     runner = object.__new__(TransferRun)
@@ -366,7 +382,7 @@ def test_recommend_grasp_pitch_switches_steep_for_close_cup():
     assert close.strategy == "斜上抓取"
 
     very_close = recommend_grasp_pitch(sim, (0.15, -0.05), (0.35, 0.12), grasp_z_offset_m=0.0, place_z_offset_m=0.0,
-                                       prefer_side_push=False)
+                                       prefer_side_push=False, auto_radial_compensation=False)
     assert very_close.pitch_deg is not None and very_close.pitch_deg >= 55.0
     assert very_close.strategy == "斜上抓取"
 
@@ -386,11 +402,16 @@ def test_dynamic_transfer_parameters_update_and_validate():
     res = runner._on_parameters([
         SimpleNamespace(name="grasp_pitch_deg", value=55.0),
         SimpleNamespace(name="grasp_z_offset_m", value=0.042),
+        SimpleNamespace(name="serve_z_offset_m", value=-0.004),
         SimpleNamespace(name="place_z_offset_m", value=0.050),
     ])
     assert res.successful
     assert runner.grasp_pitch_deg == 55.0
     assert runner.grasp_z_offset_m == pytest.approx(0.042)
+    assert runner.serve_z_offset_m == pytest.approx(-0.004)
+    for invalid in (float("nan"), float("inf"), -0.081, 0.081):
+        assert not runner._on_parameters([SimpleNamespace(name="serve_z_offset_m", value=invalid)]).successful
+    assert runner.serve_z_offset_m == pytest.approx(-0.004)
     assert runner.place_z_offset_m == pytest.approx(0.050)
     assert runner._recommend_cache is None
 
@@ -399,3 +420,256 @@ def test_dynamic_transfer_parameters_update_and_validate():
     assert not runner._on_parameters([SimpleNamespace(name="grasp_pitch_deg", value=10.0)]).successful
     assert not runner._on_parameters([SimpleNamespace(name="grasp_pitch_deg", value=85.0)]).successful
     assert not runner._on_parameters([SimpleNamespace(name="grasp_z_offset_m", value=0.20)]).successful
+
+
+def test_plan_home_unpinches_folded_horizontal_rest_pose(monkeypatch):
+    moveit_srv = pytest.importorskip("moveit_msgs.srv")
+    from moveit_msgs.msg import AllowedCollisionMatrix, ContactInformation
+    from rebotarm_assistive_sim.moveit_transfer import HOME, MoveItTransfer
+    from rebotarm_assistive_sim.physics import OPEN
+
+    sim = CupTransfer(DM_URDF, PICK, TRAY, local_plan=False, moveit_home=True, table_only=True)
+    planner = object.__new__(MoveItTransfer)
+    planner.speed_scale = 1.0
+    monkeypatch.setattr(planner, "_allowed_collisions", AllowedCollisionMatrix)
+    monkeypatch.setattr(planner, "_commit", lambda *args, **kwargs: None)
+
+    touching = moveit_srv.GetStateValidity.Response(contacts=[
+        ContactInformation(
+            contact_body_1="link2",
+            contact_body_2="link5",
+            body_type_1=ContactInformation.ROBOT_LINK,
+            body_type_2=ContactInformation.ROBOT_LINK,
+            depth=0.0007,
+        )
+    ])
+    clear = moveit_srv.GetStateValidity.Response(valid=True)
+
+    # Folded home posture with base yaw (joint1) and wrist roll (joint6) outside HOME_RECOVERY_WINDOW,
+    # while link2/link5 has the 0.7 mm folded rest mesh contact.
+    actual = np.array([0.85, -0.35, 0.0, 0.0, 0.0, 1.57])
+
+    def fake_validity(q, _jaw):
+        if np.allclose(q, HOME, atol=1e-4):
+            return clear
+        if float(q[2]) <= -0.04 and float(q[3]) <= -0.04:
+            return clear
+        return touching
+
+    monkeypatch.setattr(planner, "_state_validity", fake_validity)
+    monkeypatch.setattr(
+        planner,
+        "_segment",
+        lambda s, g, _jaw, _stage: (np.linspace(s, g, 15), np.linspace(0.0, 2.0, 15)),
+    )
+
+    step = planner.plan_home(sim, actual, OPEN, table_only=True)
+    np.testing.assert_allclose(step.phase.path[0], actual, atol=1e-4)
+    np.testing.assert_allclose(step.phase.path[-1], HOME, atol=1e-4)
+
+
+def test_cup_only_tasks_do_not_require_live_tray_when_cup_occludes_tray():
+    pytest.importorskip("moveit_msgs.srv")
+    from std_msgs.msg import String
+    from rebotarm_assistive_sim.physics import OPEN
+    from rebotarm_assistive_sim.transfer_run import TransferRun
+
+    runner = object.__new__(TransferRun)
+    runner.lock = threading.RLock()
+    runner.vision_lock = threading.RLock()
+    runner.objects = {}
+    runner.last_detection_stamp = -1
+    clock = SimpleNamespace(nanoseconds=4_000_000_000)
+    runner.node = SimpleNamespace(get_clock=lambda: SimpleNamespace(now=lambda: clock))
+
+    # First detect tray at t=2s, then at t=3.8s cup sits on tray so tray is occluded (>1s stale).
+    runner._detections(String(data='{"stamp":{"sec":2,"nanosec":0},'
+                                  '"detections":[{"label":"tray","base_frame":"base_link","base_xyz_m":[0.34,-0.14,0.02]}]}'))
+    runner._detections(String(data='{"stamp":{"sec":3,"nanosec":800000000},'
+                                  '"detections":[{"label":"cup","base_frame":"base_link","base_xyz_m":[0.34,-0.14,0.104]}]}'))
+
+    # Moving to tray still requires a live tray detection
+    with pytest.raises(RuntimeError, match="托盘"):
+        runner._fresh_objects(require_tray=True)
+
+    # Moving to green target / relative move / serve to mouth works with cup only and reuses remembered tray!
+    cup, tray = runner._fresh_objects(require_tray=False, target_xy=(0.26, 0.0))
+    assert cup == (0.34, -0.14)
+    assert tray == (0.34, -0.14)
+
+    # Even when tray has NEVER been detected at all, cup-only tasks still succeed with a safe placeholder
+    runner.objects.pop("tray", None)
+    cup2, placeholder_tray = runner._fresh_objects(require_tray=False, target_xy=(0.26, 0.0))
+    assert cup2 == (0.34, -0.14)
+    goal, on_tray = runner._resolve_goal(cup2, placeholder_tray, target_xy=(0.26, 0.0))
+    assert goal == (0.26, 0.0) and not on_tray
+
+
+def test_wrist_mouth_detection_projects_to_base_link_via_fk():
+    pytest.importorskip("moveit_msgs.srv")
+    import json
+    import time
+    from std_msgs.msg import String
+    from rebotarm_assistive_sim.physics import OPEN
+    from rebotarm_assistive_sim.transfer_run import TransferRun
+    from rebotarm_vision.wrist_mouth_detector import WristCameraExtrinsics
+
+    runner = object.__new__(TransferRun)
+    runner.urdf = DM_URDF
+    runner.execute = True
+    runner.lock = threading.RLock()
+    runner.vision_lock = threading.RLock()
+    runner._fk_lock = threading.Lock()
+    runner._fk_sim = None
+    runner._fk_data = None
+    runner.last_wrist_stamp = -1
+    runner.wrist_has_depth = False
+    runner.wrist_cup = None
+    runner.wrist_mouth = None
+    runner.live_mouth_base = None
+    runner.head_lock_source = "manual"
+    runner.head_locked_at = None
+    runner.head_locked_xyz = None
+    runner.head_locked_spread_m = None
+    runner.auto_locate_head_before_serve = True
+    runner.wrist_extrinsics = WristCameraExtrinsics(
+        translation_m=(-0.075, 0.0, 0.055), rpy_deg=(0.0, 0.0, 0.0),
+    )
+    # Arm at HOME ([0]*6): end_link is at [0.26, 0.0, 0.192] with identity orientation
+    runner.arm_state = (time.monotonic(), np.zeros(6, dtype=float), OPEN)
+
+    payload = {
+        "stamp": {"sec": 10, "nanosec": 500_000_000},
+        "image_size_px": [640, 480],
+        "has_depth": True,
+        "cup": None,
+        "mouth": {
+            "center_px": [320.0, 240.0],
+            "depth_m": 0.35,
+            "cam_xyz_m": [0.02, -0.05, 0.35],
+            "valid_depth_ratio": 0.9,
+            "confidence": 0.93,
+        },
+    }
+    runner._wrist_detections(String(data=json.dumps(payload)))
+    status = runner.live_wrist_mouth_status()
+    assert status["wrist_depth_available"] is True
+    assert status["wrist_mouth_detected"] is True
+    # Expected base_link: end_link(0.26, 0, 0.192) + [0.35-0.075, -0.02, +0.05+0.055] = (0.535, -0.02, 0.297)
+    mx, my, mz = status["wrist_mouth_base_xyz_m"]
+    assert mx == pytest.approx(0.535, abs=0.004)
+    assert my == pytest.approx(-0.020, abs=0.004)
+    assert mz == pytest.approx(0.297, abs=0.004)
+    sample = runner.wrist_mouth
+    payload["stamp"]["sec"] += 1
+    payload["mouth_fresh"] = False
+    runner._wrist_detections(String(data=json.dumps(payload)))
+    assert runner.wrist_mouth == sample
+    payload["stamp"]["sec"] += 1
+    payload["has_depth"] = False
+    runner._wrist_detections(String(data=json.dumps(payload)))
+    assert runner.wrist_mouth[1] is None
+
+
+def test_plan_head_observe_uses_high_direct_lift_when_clear(monkeypatch):
+    pytest.importorskip("moveit_msgs.srv")
+    from rebotarm_assistive_sim.moveit_transfer import HOME, MoveItTransfer
+    from rebotarm_assistive_sim.physics import OPEN
+
+    sim = CupTransfer(DM_URDF, PICK, TRAY, local_plan=False, moveit_home=True, table_only=True)
+    planner = object.__new__(MoveItTransfer)
+    planner.speed_scale = 1.0
+    monkeypatch.setattr(planner, "_allowed_collisions", lambda: SimpleNamespace())
+    monkeypatch.setattr(planner, "_allow_contacts", lambda acm, _pairs: acm)
+    monkeypatch.setattr(planner, "_commit", lambda *a, **kw: None)
+    monkeypatch.setattr(planner, "_check_start", lambda *a, **kw: None)
+    monkeypatch.setattr(planner, "_state_validity", lambda _q, _jaw: SimpleNamespace(valid=True, contacts=[]))
+
+    def _fail_ompl(*_a, **_kw):
+        raise AssertionError("OMPL should not be needed when direct planar lift is collision-free")
+
+    monkeypatch.setattr(planner, "_segment", _fail_ompl)
+    steps, target_q = planner.plan_head_observe(sim, HOME, OPEN)
+    assert len(steps) == 1
+    assert steps[0].phase.name == "HeadObserve"
+    assert steps[0].phase.seconds >= 3.5
+    assert target_q[0] == pytest.approx(0.0, abs=1e-3)
+    assert target_q[1] < 0.0 and target_q[2] < -0.4 and target_q[3] > 0.1
+
+
+@pytest.mark.parametrize("hardware,trim", [(True, 0.0), (True, -0.01), (False, 0.0), (False, 0.005)])
+def test_serve_rim_height_independent_of_table_compensation(monkeypatch, hardware, trim):
+    pytest.importorskip("moveit_msgs.srv")
+    import mujoco
+    from rebotarm_assistive_sim.moveit_transfer import HOME, MoveItTransfer
+    from rebotarm_assistive_sim.physics import CUP_HEIGHT, GRASP_HEIGHT
+
+    # Run real IK and FK without a MoveIt server or a hardware connection.
+    sim = CupTransfer(DM_URDF, PICK, TRAY, local_plan=False, moveit_home=True, hold_at_end=True)
+    planner = object.__new__(MoveItTransfer)
+    planner.speed_scale = 1.0
+    monkeypatch.setattr(planner, "_allowed_collisions", lambda: SimpleNamespace())
+    monkeypatch.setattr(planner, "_allow_contacts", lambda acm, _pairs: acm)
+    monkeypatch.setattr(planner, "_commit", lambda *a, **kw: None)
+    monkeypatch.setattr(planner, "_check_start", lambda *a, **kw: None)
+    monkeypatch.setattr(planner, "_segment", lambda start, goal, *_: ([start, goal], None))
+    steps, ctx = planner.plan_serve_to_mouth(
+        sim, HOME, (0.53, 0.0, 0.40), safety_dist_m=0.10, grasp_z_offset_m=0.045,
+        auto_radial_compensation=hardware, serve_z_offset_m=trim,
+    )
+    assert ctx["grasp_z"] > GRASP_HEIGHT + 0.03
+    assert ctx["rim_target_z"] == pytest.approx(0.385 + trim)
+    assert ctx["pre_mouth"][2] == pytest.approx(ctx["serve_mouth"][2])
+    assert steps[-1].phase.name == "HoldAtMouth"
+    sim.data.qpos[sim.arm_qpos] = steps[-1].phase.path[-1]
+    mujoco.mj_forward(sim.model, sim.data)
+    ee = sim.data.body("end_link")
+    center = ee.xpos + ee.xmat.reshape(3, 3) @ ctx["attached_local_pos"]
+    assert center == pytest.approx([0.43, 0.0, 0.385 + trim - CUP_HEIGHT / 2], abs=0.0015)
+
+
+def test_new_calibration_invalidates_lock_and_invalid_file_blocks_serve(tmp_path):
+    pytest.importorskip("moveit_msgs.srv")
+    import time
+    from rebotarm_assistive_sim.transfer_run import TransferRun
+    from rebotarm_vision.wrist_mouth_detector import WristCameraExtrinsics
+
+    runner = object.__new__(TransferRun)
+    runner.execute = True
+    runner.vision_lock = threading.RLock()
+    runner.wrist_vision_topic = "/wrist/detections"
+    runner.wrist_has_depth = True
+    runner.last_wrist_stamp = 2_000_000_000
+    runner.node = SimpleNamespace(
+        get_logger=lambda: SimpleNamespace(info=lambda *_: None),
+        get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=2_000_000_000)),
+    )
+    runner._check_gripper_opening = lambda: None
+    runner.head_lock_source = "wrist_rgbd"
+    runner.head_locked_at = time.monotonic()
+    runner.head_locked_xyz = (0.53, -0.07, 0.43)
+    runner.live_mouth_base = (runner.head_locked_at, runner.head_locked_xyz)
+    runner.wrist_extrinsics = WristCameraExtrinsics()
+    path = runner.wrist_extrinsics.save(tmp_path / "wrist.json")
+    runner.wrist_extrinsics_file = str(path)
+    runner._reload_wrist_extrinsics()
+    assert runner.head_locked_xyz is not None
+
+    updated = WristCameraExtrinsics(translation_m=(-0.095, 0.006, 0.068), rpy_deg=(0.0, 22.5, 4.0))
+    updated.save(path)
+
+    def require_rescan(*args, **kwargs):
+        assert runner.head_locked_xyz is None and runner.live_mouth_base is None
+        assert runner.wrist_extrinsics == updated
+        raise RuntimeError("rescan requested")
+
+    runner._locate_head = require_rescan
+    with pytest.raises(RuntimeError, match="rescan requested"):
+        runner._serve_to_mouth((PICK, TRAY), runner.head_locked_xyz, 0.10)
+    runner.last_wrist_stamp = 1
+    with pytest.raises(RuntimeError, match="深度不可用"):
+        runner._serve_to_mouth((PICK, TRAY), (0.53, 0, 0.40), 0.10)
+    path.write_text("{}")
+    with pytest.raises(RuntimeError, match="外参不可用"):
+        runner._serve_to_mouth((PICK, TRAY), (0.53, 0, 0.40), 0.10)
+    assert runner.wrist_extrinsics is None

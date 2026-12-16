@@ -67,3 +67,37 @@ def test_wrist_ibvs_calibration_fit_and_step_clamping(tmp_path):
     # Large error should be clamped to max_step_m = 0.025 m
     big_delta, _ = loaded.compute_correction((320.0, 40.0))
     assert abs(np.linalg.norm(big_delta) - 0.025) < 1e-6
+
+
+def test_wrist_cup_detector_accepts_extra_steep_target_and_metadata(tmp_path):
+    frame = np.full((480, 640, 3), 220, dtype=np.uint8)
+    # Cup near 45-deg target (220, 200), far (>250 px) from 25-deg target (471, 326)
+    cv2.circle(frame, (220, 200), 48, (20, 120, 245), -1)
+
+    single = WristCupDetector(target_px=(471.4, 325.9), max_target_dist_px=200.0)
+    assert single.detect(frame) is None
+
+    dual = WristCupDetector(
+        target_px=(471.4, 325.9),
+        extra_targets_px=((225.0, 205.0),),
+        max_target_dist_px=200.0,
+    )
+    det = dual.detect(frame)
+    assert det is not None
+    assert abs(det.center_px[0] - 220.0) < 2.0
+    assert abs(det.center_px[1] - 200.0) < 2.0
+
+    cal45 = WristIBVSCalibration(
+        image_size_px=(640, 480),
+        target_px=(225.0, 205.0),
+        pixel_to_base_xy=np.array([[0.0, -0.0004], [-0.0004, 0.0]]),
+        obs_pitch_deg=45.0,
+        obs_height_m=0.190,
+        view_offset_xy_m=(0.0, 0.0),
+    )
+    p = tmp_path / "cal45.json"
+    p.write_text(json.dumps(cal45.as_dict()), encoding="utf-8")
+    loaded = WristIBVSCalibration.load(p)
+    assert loaded.obs_pitch_deg == 45.0
+    assert abs(loaded.obs_height_m - 0.190) < 1e-6
+    assert loaded.view_offset_xy_m == (0.0, 0.0)

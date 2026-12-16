@@ -42,8 +42,8 @@ OPEN = 0.0475
 CLOSED = 0.015
 DT = 0.002
 # Convex MuJoCo contacts observed where MoveIt's DM meshes have clearance.
-HOME_SIM_CONTACT_DEPTH = 0.015
-WRIST_SIM_CONTACT_DEPTH = 0.005
+HOME_SIM_CONTACT_DEPTH = 0.035
+WRIST_SIM_CONTACT_DEPTH = 0.015
 
 
 def _xml_numbers(values):
@@ -235,6 +235,12 @@ class CupTransfer:
         self.arm_body_ids = {self.model.body(name).id for name in ARM_BODIES}
         self.moveit_home = moveit_home
         self.home_contact_bodies = frozenset(self.model.body(name).id for name in ("link2", "link4"))
+        self.home_overshoot_pairs = (
+            frozenset(self.model.body(name).id for name in ("link2", "link5")),
+            frozenset(self.model.body(name).id for name in ("link1", "link5")),
+            frozenset(self.model.body(name).id for name in ("link1", "link4")),
+            frozenset(self.model.body(name).id for name in ("link1", "link3")),
+        )
         self.wrist_contact_bodies = frozenset(self.model.body(name).id for name in ("link4", "link6"))
         self.tray_floor_id = self.model.geom("tray_floor").id
         self.phases = self._plan() if local_plan else (Phase("Ready", 1.0, np.zeros((1, 6)), OPEN, OPEN),)
@@ -453,7 +459,11 @@ class CupTransfer:
                     continue
                 if self.moveit_home and (
                     (bodies == self.home_contact_bodies and contact.dist >= -HOME_SIM_CONTACT_DEPTH
-                     and np.max(np.abs(data.qpos[self.arm_qpos[2:4]])) <= 0.03)
+                     and abs(float(data.qpos[self.arm_qpos[2]])) <= 0.12
+                     and float(data.qpos[self.arm_qpos[3]]) <= 0.10)
+                    or (bodies in self.home_overshoot_pairs and contact.dist >= -0.010
+                        and abs(float(data.qpos[self.arm_qpos[2]])) <= 0.08
+                        and abs(float(data.qpos[self.arm_qpos[3]])) <= 0.08)
                     or (bodies == self.wrist_contact_bodies and contact.dist >= -WRIST_SIM_CONTACT_DEPTH)
                 ):
                     continue

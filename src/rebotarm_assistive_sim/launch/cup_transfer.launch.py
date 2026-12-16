@@ -34,6 +34,7 @@ def generate_launch_description():
     camera = LaunchConfiguration("camera_device")
     wrist_camera = LaunchConfiguration("wrist_camera_device")
     wrist_ibvs = LaunchConfiguration("wrist_ibvs_calibration_file")
+    wrist_ibvs_steep = LaunchConfiguration("wrist_ibvs_steep_calibration_file")
     return LaunchDescription([
         *[DeclareLaunchArgument(name, default_value=value, description="Coordinate in base_link, metres")
           for name, value in positions.items()],
@@ -60,13 +61,23 @@ def generate_launch_description():
                               description="Optional wrist RGB camera device (e.g. RealSense D435i RGB /dev/v4l/by-path/...)"),
         DeclareLaunchArgument("wrist_ibvs_calibration_file", default_value="",
                               description="Optional wrist IBVS Jacobian calibration JSON for fine alignment"),
+        DeclareLaunchArgument("wrist_ibvs_steep_calibration_file", default_value="",
+                              description="Optional 45-deg steep wrist IBVS calibration JSON for close-range grasps"),
+        DeclareLaunchArgument("wrist_extrinsics_file", default_value="",
+                              description="Optional wrist camera 3D hand-eye extrinsics JSON for head/mouth localization"),
+        DeclareLaunchArgument("enable_wrist_mouth_detection", default_value="true",
+                              description="Enable wrist RealSense RGB-D 3D mouth detection alongside cup IBVS"),
+        DeclareLaunchArgument("auto_locate_head_before_serve", default_value="true",
+                              description="Automatically scan and lock user mouth 3D pose with wrist D435i before serving"),
         DeclareLaunchArgument("wrist_vision_topic", default_value=PythonExpression([
-            "'/wrist/detections' if bool('", wrist_camera, "') or bool('", wrist_ibvs, "') else ''",
+            "'/wrist/detections' if bool('", wrist_camera, "') or bool('", wrist_ibvs, "') or bool('", wrist_ibvs_steep, "') else ''",
         ])),
         DeclareLaunchArgument("grasp_pitch_deg", default_value="0.0",
                               description="Grasp pitch angle in degrees (0=auto recommended, 20-75=manual)"),
         DeclareLaunchArgument("grasp_z_offset_m", default_value="0.0",
                               description="Vertical offset in metres added to grasp height (e.g. 0.010 for wrist camera droop)"),
+        DeclareLaunchArgument("serve_z_offset_m", default_value="0.0",
+                              description="Independent vertical trim in metres for the cup rim at the serving pose"),
         DeclareLaunchArgument("place_z_offset_m", default_value="0.0",
                               description="Vertical offset in metres added to tray release height (e.g. 0.028 for gentle drop)"),
         DeclareLaunchArgument("grasp_radial_offset_m", default_value="0.0",
@@ -83,6 +94,14 @@ def generate_launch_description():
                               description="Launch offline English Whisper voice controller for cup transfer"),
         DeclareLaunchArgument("voice_model_size", default_value="base",
                               description="Offline faster-whisper model size (e.g. base, small)"),
+        DeclareLaunchArgument("enable_user_vision", default_value="true",
+                              description="Launch front-camera hand gesture and facial action controller"),
+        DeclareLaunchArgument("user_camera_device", default_value="",
+                              description="Optional front user-facing camera device (auto-excludes overhead and RealSense)"),
+        DeclareLaunchArgument("start_gesture_enabled", default_value="false",
+                              description="Enable hand gesture recognition immediately at launch"),
+        DeclareLaunchArgument("start_face_enabled", default_value="false",
+                              description="Enable facial action recognition immediately at launch"),
         DeclareLaunchArgument("tray_rim_height_m", default_value="0.020"),
         GroupAction([IncludeLaunchDescription(
             PythonLaunchDescriptionSource(str(Path(get_package_share_directory("rebotarm_moveit_config"))
@@ -108,6 +127,9 @@ def generate_launch_description():
                              "'' if '", wrist_camera, "'.lower() == 'auto' else '", wrist_camera, "'",
                          ]),
                          "ibvs_calibration_file": wrist_ibvs,
+                         "steep_ibvs_calibration_file": wrist_ibvs_steep,
+                         "enable_mouth_detection": ParameterValue(
+                             LaunchConfiguration("enable_wrist_mouth_detection"), value_type=bool),
                          "show_preview": ParameterValue(
                              LaunchConfiguration("show_camera_preview"), value_type=bool)}],
         ),
@@ -126,8 +148,13 @@ def generate_launch_description():
                 "vision_topic": ParameterValue(LaunchConfiguration("vision_topic"), value_type=str),
                 "wrist_vision_topic": ParameterValue(LaunchConfiguration("wrist_vision_topic"), value_type=str),
                 "wrist_ibvs_calibration_file": ParameterValue(wrist_ibvs, value_type=str),
+                "wrist_ibvs_steep_calibration_file": ParameterValue(wrist_ibvs_steep, value_type=str),
+                "wrist_extrinsics_file": ParameterValue(LaunchConfiguration("wrist_extrinsics_file"), value_type=str),
+                "auto_locate_head_before_serve": ParameterValue(
+                    LaunchConfiguration("auto_locate_head_before_serve"), value_type=bool),
                 "grasp_pitch_deg": ParameterValue(LaunchConfiguration("grasp_pitch_deg"), value_type=float),
                 "grasp_z_offset_m": ParameterValue(LaunchConfiguration("grasp_z_offset_m"), value_type=float),
+                "serve_z_offset_m": ParameterValue(LaunchConfiguration("serve_z_offset_m"), value_type=float),
                 "place_z_offset_m": ParameterValue(LaunchConfiguration("place_z_offset_m"), value_type=float),
                 "grasp_radial_offset_m": ParameterValue(LaunchConfiguration("grasp_radial_offset_m"), value_type=float),
                 "motion_speed_scale": ParameterValue(LaunchConfiguration("motion_speed_scale"), value_type=float),
@@ -145,6 +172,21 @@ def generate_launch_description():
                 "model_size": LaunchConfiguration("voice_model_size"),
                 "model_device": "cpu",
                 "compute_type": "int8",
+            }],
+        ),
+        Node(
+            package="rebotarm_vision", executable="assistive_vision_node",
+            namespace="cup_transfer", output="screen",
+            condition=IfCondition(LaunchConfiguration("enable_user_vision")),
+            parameters=[{
+                "cup_namespace": "cup_transfer",
+                "camera_device": LaunchConfiguration("user_camera_device"),
+                "start_gesture_enabled": ParameterValue(
+                    LaunchConfiguration("start_gesture_enabled"), value_type=bool
+                ),
+                "start_face_enabled": ParameterValue(
+                    LaunchConfiguration("start_face_enabled"), value_type=bool
+                ),
             }],
         ),
         Node(

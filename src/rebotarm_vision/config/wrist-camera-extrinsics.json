@@ -1,0 +1,20 @@
+{
+  "frame_parent": "end_link",
+  "frame_child": "wrist_camera_color_optical_frame",
+  "translation_m": [
+    -0.095,
+    0.006,
+    0.068
+  ],
+  "rpy_deg": [
+    0.0,
+    22.5,
+    4.0
+  ],
+  "head_observe_xyz_m": [
+    0.18,
+    0.0,
+    0.38
+  ],
+  "head_observe_pitch_deg": -12.0
+}

@@ -70,6 +70,10 @@ def main():
                         help="Arm XY offset from cup during wrist observation in mm (default: -60 mm = 6cm behind cup)")
     parser.add_argument("--view-offset-y-mm", type=float, default=0.0,
                         help="Arm Y offset from cup during wrist observation in mm (default: 0 mm)")
+    parser.add_argument("--obs-pitch-deg", type=float, default=25.0,
+                        help="Gripper pitch angle during wrist observation in degrees (default: 25)")
+    parser.add_argument("--obs-height-mm", type=float, default=175.0,
+                        help="Gripper TCP height Z during wrist observation in mm (default: 175)")
     parser.add_argument("--output", type=Path, default=Path("build/wrist-ibvs-calibration.json"))
     args = parser.parse_args()
 
@@ -113,6 +117,8 @@ def main():
             obs_pixels,
             offsets_xy,
             view_offset_xy_m=(args.view_offset_x_mm / 1000.0, args.view_offset_y_mm / 1000.0),
+            obs_pitch_deg=float(args.obs_pitch_deg),
+            obs_height_m=float(args.obs_height_mm) / 1000.0,
         )
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(calibration.as_dict(), indent=2) + "\n", encoding="utf-8")

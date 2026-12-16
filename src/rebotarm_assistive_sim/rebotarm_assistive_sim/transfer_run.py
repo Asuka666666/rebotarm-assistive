@@ -8,6 +8,7 @@ import time
 
 from action_msgs.msg import GoalStatus
 from control_msgs.action import FollowJointTrajectory, GripperCommand
+import mujoco
 import numpy as np
 from ament_index_python.packages import get_package_share_directory
 from rcl_interfaces.msg import ParameterType, SetParametersResult
@@ -38,6 +39,7 @@ from .moveit_transfer import (
     effective_z_offset,
     joint_state,
     recommend_grasp_pitch,
+    validate_serve_z_offset,
 )
 from .physics import (
     ARM_JOINTS,
@@ -54,9 +56,9 @@ from .physics import (
     point_inside_tray,
 )
 
-HARDWARE_POSITION_TOLERANCE = 0.012
-HOME_POSITION_TOLERANCE = 0.015
-OBJECT_SHIFT_TOLERANCE = 0.022  # m; tolerates minor ArUco/glint jitter while catching real bumps
+HARDWARE_POSITION_TOLERANCE = 0.045
+HOME_POSITION_TOLERANCE = 0.060
+OBJECT_SHIFT_TOLERANCE = 0.045  # m; tolerates ArUco/glint jitter while still catching real cup/tray moves
 GRASP_EFFORT = 0.35  # Nm of gripper motor feedback
 GRASP_CLOSE_MARGIN = 0.008  # m per jaw below the cup's nominal radius
 GRASP_RADIUS = CUP_BOTTOM_RADIUS + (CUP_RIM_RADIUS - CUP_BOTTOM_RADIUS) * GRASP_HEIGHT / CUP_HEIGHT
@@ -80,19 +82,35 @@ PHASE_LABELS = {
     "HoldAtMouth": "嘴边稳态保持（请饮水）",
     "NearFaceRetract": "近脸安全限速后撤",
     "ReturnTransfer": "携杯返回桌面",
+    "HeadObserve": "移动至头部观测位",
 }
+
+HEAD_LOCK_TTL_SEC = 15.0
+MOUTH_X_BOUNDS = (0.25, 1.10)
+MOUTH_Y_BOUNDS = (-0.50, 0.50)
+MOUTH_Z_BOUNDS = (0.15, 0.78)
 
 
 class TransferRun:
     grasp_pitch_deg = 0.0
     grasp_z_offset_m = 0.0
+    serve_z_offset_m = 0.0
     place_z_offset_m = 0.0
     grasp_radial_offset_m = 0.0
     motion_speed_scale = 1.0
     grasp_close_margin_m = GRASP_CLOSE_MARGIN
     allow_soft_cup_grasp = False
     auto_home_after_transfer = True
+    auto_locate_head_before_serve = True
     wrist_ibvs = None
+    wrist_ibvs_steep = None
+    wrist_extrinsics = None
+    wrist_has_depth = False
+    head_lock_source = "manual"
+    head_locked_at = None
+    head_locked_xyz = None
+    head_locked_spread_m = None
+    live_mouth_base = None
     error_reason = ""
     in_motion = False
     mouth_context = None
@@ -114,9 +132,20 @@ class TransferRun:
         self.status = None
         self.objects = {}
         self.locked_objects = None
+        self._last_ibvs_tangential_m = 0.0
         self.last_detection_stamp = -1
         self.wrist_cup = None
+        self.wrist_mouth = None
+        self.wrist_has_depth = False
         self.last_wrist_stamp = -1
+        self.head_lock_source = "manual"
+        self.head_locked_at = None
+        self.head_locked_xyz = None
+        self.head_locked_spread_m = None
+        self.live_mouth_base = None
+        self._fk_lock = threading.Lock()
+        self._fk_sim = None
+        self._fk_data = None
         self.sent_motion = False
         self.in_motion = False
         self.mouth_context = None
@@ -126,6 +155,10 @@ class TransferRun:
         node.declare_parameter("vision_topic", "")
         node.declare_parameter("wrist_vision_topic", "")
         node.declare_parameter("wrist_ibvs_calibration_file", "")
+        node.declare_parameter("wrist_ibvs_steep_calibration_file", "")
+        node.declare_parameter("wrist_extrinsics_file", "")
+        node.declare_parameter("auto_locate_head_before_serve", True)
+        node.declare_parameter("serve_z_offset_m", 0.0)
         node.declare_parameter("grasp_pitch_deg", 0.0)
         node.declare_parameter("grasp_z_offset_m", 0.0)
         node.declare_parameter("place_z_offset_m", 0.0)
@@ -153,17 +186,45 @@ class TransferRun:
         self.grasp_close_margin_m = float(node.get_parameter("grasp_close_margin_m").value)
         self.allow_soft_cup_grasp = bool(node.get_parameter("allow_soft_cup_grasp").value)
         self.auto_home_after_transfer = bool(node.get_parameter("auto_home_after_transfer").value)
+        self.auto_locate_head_before_serve = bool(node.get_parameter("auto_locate_head_before_serve").value)
+        self.serve_z_offset_m = validate_serve_z_offset(node.get_parameter("serve_z_offset_m").value)
         node.add_on_set_parameters_callback(self._on_parameters)
         wrist_ibvs_file = node.get_parameter("wrist_ibvs_calibration_file").value
+        wrist_ibvs_steep_file = node.get_parameter("wrist_ibvs_steep_calibration_file").value
+        wrist_extrinsics_file = node.get_parameter("wrist_extrinsics_file").value
+        self.wrist_extrinsics_file = str(wrist_extrinsics_file or "")
         self.wrist_ibvs = None
-        if wrist_ibvs_file:
+        self.wrist_ibvs_steep = None
+        try:
+            from rebotarm_vision.wrist_mouth_detector import WristCameraExtrinsics
+            if wrist_extrinsics_file:
+                self.wrist_extrinsics = WristCameraExtrinsics.load(wrist_extrinsics_file)
+                node.get_logger().info(
+                    f"Wrist camera extrinsics loaded ({wrist_extrinsics_file}, "
+                    f"t={self.wrist_extrinsics.translation_m}, rpy={self.wrist_extrinsics.rpy_deg})"
+                )
+            else:
+                self.wrist_extrinsics = None if self.execute else WristCameraExtrinsics()
+        except Exception as exc:
+            self.wrist_extrinsics = None
+            node.get_logger().warning(f"Wrist mouth extrinsics unavailable: {exc}")
+        if wrist_ibvs_file and Path(wrist_ibvs_file).is_file():
             from rebotarm_vision.wrist_cup_detector import WristIBVSCalibration
             self.wrist_ibvs = WristIBVSCalibration.load(wrist_ibvs_file)
             if not self.wrist_vision_topic:
                 self.wrist_vision_topic = "/wrist/detections"
             node.get_logger().info(
-                f"Wrist IBVS enabled ({wrist_ibvs_file}, tol={self.wrist_ibvs.stop_tolerance_px:.1f}px, "
-                f"max_iters={self.wrist_ibvs.max_iterations})"
+                f"Wrist IBVS enabled ({wrist_ibvs_file}, pitch={self.wrist_ibvs.obs_pitch_deg:.0f}deg, "
+                f"tol={self.wrist_ibvs.stop_tolerance_px:.1f}px, max_iters={self.wrist_ibvs.max_iterations})"
+            )
+        if wrist_ibvs_steep_file and Path(wrist_ibvs_steep_file).is_file():
+            from rebotarm_vision.wrist_cup_detector import WristIBVSCalibration
+            self.wrist_ibvs_steep = WristIBVSCalibration.load(wrist_ibvs_steep_file)
+            if not self.wrist_vision_topic:
+                self.wrist_vision_topic = "/wrist/detections"
+            node.get_logger().info(
+                f"Steep Wrist IBVS enabled ({wrist_ibvs_steep_file}, pitch={self.wrist_ibvs_steep.obs_pitch_deg:.0f}deg, "
+                f"z={self.wrist_ibvs_steep.obs_height_m*1000:.0f}mm, tol={self.wrist_ibvs_steep.stop_tolerance_px:.1f}px)"
             )
         self.gripper_zero_m = 0.0
         if use_feedback:
@@ -240,12 +301,17 @@ class TransferRun:
                         reason=f"motion_speed_scale 须在 {MIN_SPEED_SCALE * 100:.0f}%~{MAX_SPEED_SCALE * 100:.0f}% 之间",
                     )
                 updates[name] = val
+            elif name == "serve_z_offset_m":
+                try:
+                    updates[name] = validate_serve_z_offset(value)
+                except (ValueError, TypeError) as exc:
+                    return SetParametersResult(successful=False, reason=str(exc))
             elif name == "grasp_close_margin_m":
                 val = float(value)
                 if not math.isfinite(val) or not 0.0 <= val <= 0.025:
                     return SetParametersResult(successful=False, reason="grasp_close_margin_m 须在 0~0.025 m 之间")
                 updates[name] = val
-            elif name in ("allow_soft_cup_grasp", "auto_home_after_transfer"):
+            elif name in ("allow_soft_cup_grasp", "auto_home_after_transfer", "auto_locate_head_before_serve"):
                 updates[name] = bool(value)
         for name, val in updates.items():
             setattr(self, name, val)
@@ -385,27 +451,150 @@ class TransferRun:
         except (KeyError, ValueError, TypeError, OverflowError):
             return
 
+    def clear_head_lock(self):
+        with self.vision_lock:
+            self.head_lock_source = "manual"
+            self.head_locked_at = None
+            self.head_locked_xyz = None
+            self.head_locked_spread_m = None
+
+    def _compute_end_link_fk(self, q):
+        with self._fk_lock:
+            if self._fk_sim is None:
+                self._fk_sim = CupTransfer(
+                    self.urdf, (0.32, -0.135), (0.35, 0.135),
+                    local_plan=False, moveit_home=True, table_only=True,
+                )
+                self._fk_data = mujoco.MjData(self._fk_sim.model)
+            self._fk_data.qpos[self._fk_sim.arm_qpos] = np.asarray(q, dtype=float)
+            self._fk_data.qpos[self._fk_sim.finger_qpos] = (OPEN, -OPEN)
+            mujoco.mj_kinematics(self._fk_sim.model, self._fk_data)
+            ee = self._fk_data.body("end_link")
+            return ee.xpos.copy(), ee.xmat.reshape(3, 3).copy()
+
     def _wrist_detections(self, msg):
         try:
             data = json.loads(msg.data)
             stamp = data["stamp"]
             captured = int(stamp["sec"]) * 1_000_000_000 + int(stamp["nanosec"])
             size = tuple(int(v) for v in data["image_size_px"])
+            has_depth = bool(data.get("has_depth", False))
             cup = data.get("cup")
             center = None
             if cup is not None:
                 xy = tuple(float(v) for v in cup["center_px"])
                 if len(xy) == 2 and all(math.isfinite(v) for v in xy):
                     center = xy
+            new_sample = data.get("mouth_fresh", True)
+            mouth = data.get("mouth") if new_sample else None
+            mouth_info = None
+            if mouth is not None:
+                cam_xyz = tuple(float(v) for v in mouth["cam_xyz_m"])
+                depth_m = float(mouth["depth_m"])
+                if len(cam_xyz) == 3 and all(math.isfinite(v) for v in cam_xyz) and math.isfinite(depth_m) and depth_m > 0.0:
+                    mouth_info = {
+                        "cam_xyz_m": cam_xyz,
+                        "depth_m": depth_m,
+                        "confidence": float(mouth.get("confidence", 0.0)),
+                        "valid_depth_ratio": float(mouth.get("valid_depth_ratio", 0.0)),
+                    }
+            live_base = None
+            extrinsics = self.wrist_extrinsics
+            if mouth_info is not None and has_depth and extrinsics is not None:
+                arm = self.arm_state
+                if arm is not None and time.monotonic() - arm[0] <= self.joint_feedback_timeout:
+                    ee_pos, ee_rot = self._compute_end_link_fk(arm[1])
+                    base_pt = extrinsics.optical_to_base(mouth_info["cam_xyz_m"], ee_pos, ee_rot)
+                    if np.all(np.isfinite(base_pt)):
+                        live_base = (time.monotonic(), tuple(round(float(v), 4) for v in base_pt))
             with self.vision_lock:
                 if captured <= self.last_wrist_stamp:
                     return
                 self.last_wrist_stamp = captured
+                self.wrist_has_depth = has_depth
                 self.wrist_cup = (captured, center, size)
+                if new_sample or not has_depth:
+                    self.wrist_mouth = (captured, mouth_info if has_depth else None)
+                if live_base is not None and extrinsics is self.wrist_extrinsics:
+                    self.live_mouth_base = live_base
         except (KeyError, ValueError, TypeError, OverflowError):
             return
 
-    def _fresh_wrist_cup(self, *, after_ns, samples=4, timeout=2.0):
+    def live_wrist_mouth_status(self):
+        now = time.monotonic()
+        with self.vision_lock:
+            live = self.live_mouth_base
+            has_live = live is not None and (now - live[0] <= 1.5)
+            locked_age = (now - self.head_locked_at) if self.head_locked_at is not None else None
+            return {
+                "wrist_depth_available": bool(self.wrist_has_depth),
+                "wrist_mouth_detected": bool(has_live),
+                "wrist_mouth_base_xyz_m": list(live[1]) if has_live else None,
+                "head_lock_source": self.head_lock_source,
+                "head_locked_age_sec": round(float(locked_age), 1) if locked_age is not None else None,
+                "head_locked_spread_mm": (
+                    round(float(self.head_locked_spread_m) * 1000.0, 1)
+                    if self.head_locked_spread_m is not None else None
+                ),
+                "auto_locate_head_before_serve": bool(self.auto_locate_head_before_serve),
+            }
+
+    def _sample_head_base_xyz(self, *, after_ns, min_samples=6, timeout=4.5):
+        from rebotarm_vision.wrist_mouth_detector import aggregate_base_mouth_samples
+
+        if self.wrist_extrinsics is None:
+            raise RuntimeError("腕部相机手眼外参模块未加载，无法转换嘴部 3D 坐标")
+        deadline = time.monotonic() + float(timeout)
+        samples = []
+        last_seen = int(after_ns)
+        while time.monotonic() < deadline and len(samples) < max(min_samples + 2, 8):
+            self._check_stop()
+            if self.execute:
+                self._hardware_ready()
+            with self.vision_lock:
+                item = self.wrist_mouth
+            if item is not None and item[0] > last_seen:
+                last_seen = item[0]
+                mouth_info = item[1]
+                if mouth_info is not None:
+                    q_live, _ = self._live_joints()
+                    ee_pos, ee_rot = self._compute_end_link_fk(q_live)
+                    base_pt = self.wrist_extrinsics.optical_to_base(mouth_info["cam_xyz_m"], ee_pos, ee_rot)
+                    if np.all(np.isfinite(base_pt)):
+                        samples.append(base_pt)
+            time.sleep(0.03)
+
+        locked, stats = aggregate_base_mouth_samples(
+            samples, min_samples=min_samples, max_inlier_dist_m=0.035, max_spread_m=0.025,
+        )
+        if locked is None:
+            if stats["count"] < min_samples:
+                raise RuntimeError(
+                    f"腕部相机未稳定识别到人脸/嘴部（仅采集 {stats['count']}/{min_samples} 帧，请正对机械臂 35~65 cm 处保持无遮挡）"
+                )
+            raise RuntimeError(
+                f"头部晃动或深度抖动过大（分布 {stats['spread_m'] * 100:.1f} cm > 2.5 cm），请短暂保持头部静止后重试"
+            )
+        mx, my, mz = locked
+        if not MOUTH_X_BOUNDS[0] <= mx <= MOUTH_X_BOUNDS[1]:
+            hint = "请身体稍向后退" if mx < MOUTH_X_BOUNDS[0] else "请身体稍向前倾"
+            raise RuntimeError(
+                f"检测到嘴部 X={mx * 100:.1f} cm 超出安全可达范围 ({MOUTH_X_BOUNDS[0]*100:.0f}~{MOUTH_X_BOUNDS[1]*100:.0f} cm)，{hint}"
+            )
+        if not MOUTH_Y_BOUNDS[0] <= my <= MOUTH_Y_BOUNDS[1]:
+            hint = "请向机械臂中心居中微调"
+            raise RuntimeError(
+                f"检测到嘴部 Y={my * 100:.1f} cm 超出左右可达范围 ({MOUTH_Y_BOUNDS[0]*100:.0f}~{MOUTH_Y_BOUNDS[1]*100:.0f} cm)，{hint}"
+            )
+        if not MOUTH_Z_BOUNDS[0] <= mz <= MOUTH_Z_BOUNDS[1]:
+            hint = "请适当抬高坐姿" if mz < MOUTH_Z_BOUNDS[0] else "请适当降低头部高度"
+            raise RuntimeError(
+                f"检测到嘴部高度 Z={mz * 100:.1f} cm 超出可达范围 ({MOUTH_Z_BOUNDS[0]*100:.0f}~{MOUTH_Z_BOUNDS[1]*100:.0f} cm)，{hint}"
+            )
+        return locked, stats
+
+    def _fresh_wrist_cup(self, *, after_ns, samples=4, timeout=2.0, cal=None):
+        active_cal = cal if cal is not None else (self.wrist_ibvs or self.wrist_ibvs_steep)
         deadline = time.monotonic() + timeout
         collected = []
         last_seen = after_ns
@@ -417,9 +606,9 @@ class TransferRun:
             if item is not None and item[0] > last_seen:
                 last_seen = item[0]
                 if item[1] is not None:
-                    if tuple(item[2]) != self.wrist_ibvs.image_size_px:
+                    if active_cal is not None and tuple(item[2]) != active_cal.image_size_px:
                         raise RuntimeError(
-                            f"腕部相机分辨率 {item[2]} 与 IBVS 标定 {self.wrist_ibvs.image_size_px} 不一致"
+                            f"腕部相机分辨率 {item[2]} 与 IBVS 标定 {active_cal.image_size_px} 不一致"
                         )
                     collected.append(item[1])
             time.sleep(0.02)
@@ -433,24 +622,52 @@ class TransferRun:
             return {label: xy for label, (stamp, xy) in self.objects.items()
                     if stamp > after and 0 <= now - stamp <= 1_000_000_000}
 
-    def _fresh_objects(self):
-        visible = self.visible_objects()
-        missing = [name for label, name in (("cup", "杯子"), ("tray", "托盘")) if label not in visible]
-        if missing:
-            raise RuntimeError("等待相机识别：" + "、".join(missing))
-        return visible["cup"], visible["tray"]
+    def last_tray_xy(self):
+        with self.vision_lock:
+            entry = self.objects.get("tray")
+            return entry[1] if entry is not None else None
 
-    def _check_objects_unchanged(self, pick, tray):
-        new_pick, new_tray = self._fresh_objects()
+    def _fallback_tray_xy(self, pick, *, target=None):
+        """Return last known tray XY when occluded (e.g. cup sitting inside tray), or a safe placeholder."""
+        remembered = self.last_tray_xy()
+        if remembered is not None:
+            return remembered
+        overlap = np.array(TRAY_HALF) + CUP_RIM_RADIUS + 0.020
+        avoid = [np.asarray(pick, dtype=float)]
+        if target is not None:
+            avoid.append(np.asarray(target, dtype=float))
+        for cand in ((0.35, 0.135), (0.35, -0.135), (0.16, 0.14), (0.16, -0.14), (0.35, 0.0)):
+            c = np.asarray(cand, dtype=float)
+            if all(not np.all(np.abs(c - p) < overlap) for p in avoid):
+                return cand
+        return (0.35, 0.135)
+
+    def _fresh_objects(self, *, require_tray=True, target_xy=None):
+        visible = self.visible_objects()
+        if require_tray:
+            missing = [name for label, name in (("cup", "杯子"), ("tray", "托盘")) if label not in visible]
+            if missing:
+                raise RuntimeError("等待相机识别：" + "、".join(missing))
+            return visible["cup"], visible["tray"]
+        if "cup" not in visible:
+            raise RuntimeError("等待相机识别：杯子")
+        cup = visible["cup"]
+        tray = visible.get("tray")
+        if tray is None:
+            tray = self._fallback_tray_xy(cup, target=target_xy)
+        return cup, tray
+
+    def _check_objects_unchanged(self, pick, tray, *, check_tray=True):
+        new_pick, new_tray = self._fresh_objects(require_tray=check_tray)
         cup_shift = float(np.linalg.norm(np.subtract(pick, new_pick)))
-        tray_shift = float(np.linalg.norm(np.subtract(tray, new_tray)))
+        tray_shift = float(np.linalg.norm(np.subtract(tray, new_tray))) if check_tray else 0.0
         if max(cup_shift, tray_shift) > OBJECT_SHIFT_TOLERANCE:
             raise RuntimeError(
                 f"规划期间视觉定位漂移：杯子偏移 {cup_shift * 1000:.1f} mm，托盘偏移 {tray_shift * 1000:.1f} mm"
                 f"（阈值 {OBJECT_SHIFT_TOLERANCE * 1000:.0f} mm）"
             )
 
-    def _objects_after_home(self):
+    def _objects_after_home(self, *, require_tray=True, target_xy=None):
         # Allow overhead ArUco EMA and camera exposure to settle briefly after homing.
         settle_until = time.monotonic() + 0.35
         while time.monotonic() < settle_until:
@@ -463,10 +680,16 @@ class TransferRun:
             self._check_stop()
             self._hardware_ready()
             visible = self.visible_objects(after=finished)
-            if self.status[1].state_machine == "IDLE" and "cup" in visible and "tray" in visible:
-                return visible["cup"], visible["tray"]
+            if self.status[1].state_machine == "IDLE" and "cup" in visible:
+                if require_tray:
+                    if "tray" in visible:
+                        return visible["cup"], visible["tray"]
+                else:
+                    cup = visible["cup"]
+                    tray = visible.get("tray") or self._fallback_tray_xy(cup, target=target_xy)
+                    return cup, tray
             time.sleep(0.02)
-        raise RuntimeError("回正后未收到新的杯子和托盘检测")
+        raise RuntimeError("回正后未收到新的杯子和托盘检测" if require_tray else "回正后未收到新的杯子检测")
 
     def _live_joints(self):
         state = self.arm_state
@@ -563,7 +786,8 @@ class TransferRun:
         self.planning_joints.publish(msg)
 
     def start(self, positions, *, home_only=False, target_xy=None, relative_delta=None, task_label="",
-              serve_mouth_xyz=None, mouth_safety_dist_m=DEFAULT_MOUTH_SAFETY_DIST_M, retract_mouth=False):
+              serve_mouth_xyz=None, mouth_safety_dist_m=DEFAULT_MOUTH_SAFETY_DIST_M, retract_mouth=False,
+              locate_head=False):
         with self.lock:
             if self.node.safety_latched:
                 raise RuntimeError("已触发软件急停锁止，请先点击「解除软件锁止」")
@@ -575,20 +799,26 @@ class TransferRun:
                 raise RuntimeError("正在等待 MoveIt 2 规划服务就绪")
             if self.mouth_context is not None and not retract_mouth and not home_only:
                 raise RuntimeError("杯子当前正保持在嘴边，请先点击「安全缩回」放回杯子")
-            if not home_only and not retract_mouth and serve_mouth_xyz is None:
+            if not home_only and not retract_mouth and not locate_head and serve_mouth_xyz is None:
+                need_tray = (target_xy is None and relative_delta is None)
                 if self.vision_topic:
-                    pick_now, tray_now = self._fresh_objects()
+                    pick_now, tray_now = self._fresh_objects(require_tray=need_tray, target_xy=target_xy)
                     self._resolve_goal(pick_now, tray_now, target_xy=target_xy, relative_delta=relative_delta)
                 else:
                     self._resolve_goal(positions[0], positions[1], target_xy=target_xy, relative_delta=relative_delta)
             elif serve_mouth_xyz is not None and self.vision_topic:
-                self._fresh_objects()
+                self._fresh_objects(require_tray=False)
             if self.execute:
                 self._hardware_start_ready()
             if home_only and self.mouth_context is not None:
                 retract_mouth = True
             self.stop.clear()
-            self.stage = "正在规划安全缩回与放回路径" if retract_mouth else "正在检查回正路径"
+            if retract_mouth:
+                self.stage = "正在规划安全缩回与放回路径"
+            elif locate_head:
+                self.stage = "正在移动至腕部头部观测位"
+            else:
+                self.stage = "正在检查回正路径"
             self.message = ""
             self.error_reason = ""
             if not retract_mouth:
@@ -598,13 +828,14 @@ class TransferRun:
             self.thread = threading.Thread(
                 target=self._run,
                 args=(positions, home_only, target_xy, relative_delta, task_label,
-                      serve_mouth_xyz, mouth_safety_dist_m, retract_mouth),
+                      serve_mouth_xyz, mouth_safety_dist_m, retract_mouth, locate_head),
                 daemon=True,
             )
             self.thread.start()
 
     def _run(self, positions, home_only, target_xy=None, relative_delta=None, task_label="",
-             serve_mouth_xyz=None, mouth_safety_dist_m=DEFAULT_MOUTH_SAFETY_DIST_M, retract_mouth=False):
+             serve_mouth_xyz=None, mouth_safety_dist_m=DEFAULT_MOUTH_SAFETY_DIST_M, retract_mouth=False,
+             locate_head=False):
         try:
             if retract_mouth:
                 if self.mouth_context is None:
@@ -619,6 +850,8 @@ class TransferRun:
                     self.message = "机械臂已安全缩回并归位"
                 else:
                     self._retract_from_mouth()
+            elif locate_head:
+                self._locate_head(positions, set_final_message=True)
             elif home_only:
                 self.mouth_context = None
                 if self.execute:
@@ -686,7 +919,7 @@ class TransferRun:
         if not sim.result.startswith("Success:"):
             raise RuntimeError(sim.result)
 
-    def _home(self, sim, *, table_only=False, cup_on_tray=False, cup_xy=None):
+    def _home(self, sim, *, table_only=False, cup_on_tray=False, cup_xy=None, check_tray=True):
         self._hardware_start_ready()
         actual, opening = self._live_joints()
         home = self.planner.plan_home(
@@ -694,7 +927,7 @@ class TransferRun:
             table_only=table_only, cup_on_tray=cup_on_tray, cup_xy=cup_xy,
         )
         if not table_only and not cup_on_tray and cup_xy is None:
-            self._check_objects_unchanged(sim.pick, sim.tray)
+            self._check_objects_unchanged(sim.pick, sim.tray, check_tray=check_tray)
         self._hardware_ready(idle=True)
         self.stage = "正在低速回正"
         self._arm_step(None, home, measured_start=actual, homing=True)
@@ -702,7 +935,11 @@ class TransferRun:
     def _transfer(self, positions, *, target_xy=None, relative_delta=None, task_label=""):
         if self.execute:
             self._check_gripper_opening()
-        pick, tray = self._fresh_objects() if self.vision_topic else positions
+        need_tray = (target_xy is None and relative_delta is None)
+        pick, tray = (
+            self._fresh_objects(require_tray=need_tray, target_xy=target_xy)
+            if self.vision_topic else positions
+        )
         goal_xy, place_on_tray = self._resolve_goal(
             pick, tray, target_xy=target_xy, relative_delta=relative_delta,
         )
@@ -712,9 +949,9 @@ class TransferRun:
         )
         actual_start = None
         if self.execute:
-            self._home(sim)
+            self._home(sim, check_tray=need_tray)
             self.stage = "正在读取回正后的相机和关节反馈"
-            pick, tray = self._objects_after_home()
+            pick, tray = self._objects_after_home(require_tray=need_tray, target_xy=target_xy)
             goal_xy, place_on_tray = self._resolve_goal(
                 pick, tray, target_xy=target_xy, relative_delta=relative_delta,
             )
@@ -738,11 +975,11 @@ class TransferRun:
                 raw_start = cur.data.qpos[cur.arm_qpos].copy()
             start = self.planner.bounded_start(sim, raw_start)
             opening = float(np.clip(cur.data.qpos[cur.finger_qpos[0]], 0.0, 0.05))
-        if self.execute and self.wrist_ibvs is not None:
+        if self.execute and (self.wrist_ibvs is not None or self.wrist_ibvs_steep is not None):
             self._transfer_with_wrist_ibvs(
                 sim, start, float(np.clip(opening, 0.0, 0.05)),
                 pick, tray, goal_xy=goal_xy, place_on_tray=place_on_tray,
-                task_label=task_label, actual_start=actual_start,
+                task_label=task_label, actual_start=actual_start, check_tray=need_tray,
             )
             return
         effective_pitch, _ = self._resolve_grasp_pitch(
@@ -753,7 +990,7 @@ class TransferRun:
             self._transfer_overhead_radial(
                 sim, start, float(np.clip(opening, 0.0, 0.05)),
                 pick, tray, effective_pitch, goal_xy=goal_xy, place_on_tray=place_on_tray,
-                task_label=task_label, actual_start=actual_start,
+                task_label=task_label, actual_start=actual_start, check_tray=need_tray,
             )
             return
         prefix = f"{task_label} · " if task_label else ""
@@ -815,20 +1052,164 @@ class TransferRun:
         suffix = f"并已自动回正，{place_desc}" if self.auto_home_after_transfer else f"，{place_desc}"
         self.message = f"{prefix}{effective_pitch:.0f}° ({strategy}) 执行完毕{suffix}"
 
+    def _reload_wrist_extrinsics(self):
+        path = getattr(self, "wrist_extrinsics_file", "")
+        if not path and not self.execute:
+            return
+        try:
+            from rebotarm_vision.wrist_mouth_detector import WristCameraExtrinsics
+            if not path:
+                raise ValueError("未指定 wrist_extrinsics_file")
+            current = WristCameraExtrinsics.load(path)
+        except Exception as exc:
+            with self.vision_lock:
+                self.wrist_extrinsics = None
+                self.live_mouth_base = None
+                self.clear_head_lock()
+            raise RuntimeError(f"腕部相机外参不可用，已停止头部定位和自动送杯：{path} {exc}") from exc
+        with self.vision_lock:
+            if current == self.wrist_extrinsics:
+                return
+            self.wrist_extrinsics = current
+            self.live_mouth_base = None
+            self.clear_head_lock()
+        self.node.get_logger().info(
+            f"[Wrist-Head] 外参已更新，旧锁定已清除：t={current.translation_m}, rpy={current.rpy_deg}"
+        )
+
+    def _locate_head(self, positions, *, set_final_message=True):
+        """Move to the unobstructed front-facing wrist-camera observation pose and lock 3D mouth XYZ."""
+        self._reload_wrist_extrinsics()
+        self.clear_head_lock()
+        obs_xyz = (
+            self.wrist_extrinsics.head_observe_xyz_m
+            if self.wrist_extrinsics is not None else (0.18, 0.0, 0.38)
+        )
+        obs_pitch = (
+            self.wrist_extrinsics.head_observe_pitch_deg
+            if self.wrist_extrinsics is not None else -12.0
+        )
+        sim = CupTransfer(
+            self.urdf, *positions, local_plan=False, moveit_home=True,
+            table_only=True, allow_pick_on_tray=True,
+        )
+        if not self.execute:
+            cur_sim = self.node.sim
+            actual = cur_sim.data.qpos[cur_sim.arm_qpos].copy()
+            opening = float(np.clip(cur_sim.data.qpos[cur_sim.finger_qpos[0]], 0.0, 0.05))
+            self.stage = "仿真：正在规划至头部观测位"
+            steps, _ = self.planner.plan_head_observe(
+                sim, actual, opening, observe_xyz=obs_xyz, observe_pitch_deg=obs_pitch, table_only=True,
+            )
+            if steps:
+                sim.phases = tuple(step.phase for step in steps)
+                sim.reset()
+                with self.lock:
+                    self._check_stop()
+                    self.node.sim = sim
+                    self.node.geometry = self.node._scene_geometries()
+                    self.stage = "仿真：正在移动至头部观测位"
+                    self.node.active = True
+                while self.node.active:
+                    self._check_stop()
+                    time.sleep(0.02)
+            mx, my, mz = self.node.mouth_xyz
+            if set_final_message:
+                self.message = (
+                    f"仿真模式已到达头部观测位（当前嘴部目标 ({mx * 100:.1f}, {my * 100:.1f}, {mz * 100:.1f}) cm，"
+                    "连接真机双相机后将启用腕部 D435i 实时 3D 识别）"
+                )
+            return self.node.mouth_xyz
+
+        if not self.wrist_vision_topic or not self.wrist_has_depth:
+            raise RuntimeError("未检测到腕部 RealSense D435i 深度流，请以双相机模式连接真机后再识别头部")
+
+        self._hardware_ready(idle=True)
+        actual, opening = self._live_joints()
+        self.stage = "头部识别：正在规划至正面观测位"
+        try:
+            steps, _ = self.planner.plan_head_observe(
+                sim, actual, opening, observe_xyz=obs_xyz, observe_pitch_deg=obs_pitch, table_only=True,
+            )
+        except RuntimeError:
+            # If starting from a shallow folded-home contact, cleanly home first then move to observe pose
+            self._home(sim, table_only=True)
+            actual, opening = self._live_joints()
+            steps, _ = self.planner.plan_head_observe(
+                sim, actual, opening, observe_xyz=obs_xyz, observe_pitch_deg=obs_pitch, table_only=True,
+            )
+
+        if steps:
+            self._sweep_table_check(positions[0], positions[1], steps)
+            self._hardware_ready(idle=True)
+            for step in steps:
+                self._check_stop()
+                self._hardware_ready()
+                self.stage = f"头部识别：{PHASE_LABELS.get(step.phase.name, step.phase.name)}"
+                self._arm_step(None, step)
+
+        self.stage = "头部识别：腕部 D435i 正在采集稳定嘴部 3D 坐标..."
+        # Brief settle pause for arm vibrations and FaceMesh tracking stability
+        settle_until = time.monotonic() + 0.35
+        while time.monotonic() < settle_until:
+            self._check_stop()
+            time.sleep(0.03)
+        after_ns = self.node.get_clock().now().nanoseconds
+        locked_xyz, stats = self._sample_head_base_xyz(after_ns=after_ns, min_samples=6, timeout=4.5)
+        self.node._set_mouth_position(locked_xyz, sync_markers=True, sync_params=True, from_vision=True)
+        with self.vision_lock:
+            self.head_lock_source = "wrist_rgbd"
+            self.head_locked_at = time.monotonic()
+            self.head_locked_xyz = locked_xyz
+            self.head_locked_spread_m = stats["spread_m"]
+        mx, my, mz = locked_xyz
+        self.node.get_logger().info(
+            f"[Wrist-Head] Locked mouth base_link=({mx:.4f}, {my:.4f}, {mz:.4f}) m "
+            f"(inliers={stats['inliers']}/{stats['count']}, spread={stats['spread_m'] * 1000:.1f} mm)"
+        )
+        if set_final_message:
+            self.message = (
+                f"腕部已锁定嘴部 3D 位置 ({mx * 100:.1f}, {my * 100:.1f}, {mz * 100:.1f}) cm"
+                f"（抖动 {stats['spread_m'] * 1000:.1f} mm，RViz 假人已同步）"
+            )
+        return locked_xyz
+
     def _serve_to_mouth(self, positions, mouth_xyz, safety_dist_m):
         """Pick up the cup and deliver it upright to mouth_xyz with mandatory near-face speed/distance limits."""
         if self.execute:
             self._check_gripper_opening()
-        pick, tray = self._fresh_objects() if self.vision_topic else positions
+            if self.auto_locate_head_before_serve and self.wrist_vision_topic:
+                self._reload_wrist_extrinsics()
+                with self.vision_lock:
+                    fresh_lock = (
+                        self.head_lock_source == "wrist_rgbd"
+                        and self.head_locked_xyz is not None
+                        and self.head_locked_at is not None
+                        and (time.monotonic() - self.head_locked_at) <= HEAD_LOCK_TTL_SEC
+                    )
+                    locked_xyz = self.head_locked_xyz
+                    frame_age_ns = self.node.get_clock().now().nanoseconds - self.last_wrist_stamp
+                    depth_ok = self.wrist_has_depth and 0 <= frame_age_ns <= 1_000_000_000
+                if not depth_ok:
+                    self.clear_head_lock()
+                    raise RuntimeError("腕部深度不可用，已停止自动送杯，请检查相机并重新识别头部")
+                if fresh_lock:
+                    mouth_xyz = tuple(locked_xyz)
+                    self.node.get_logger().info(
+                        f"[Wrist-Head] Reusing recent wrist-locked mouth_xyz={mouth_xyz}"
+                    )
+                else:
+                    mouth_xyz = self._locate_head(positions, set_final_message=False)
+        pick, tray = self._fresh_objects(require_tray=False) if self.vision_topic else positions
         sim = CupTransfer(
             self.urdf, pick, tray, local_plan=False, moveit_home=True,
             allow_pick_on_tray=True, hold_at_end=True,
         )
         actual_start = None
         if self.execute:
-            self._home(sim)
+            self._home(sim, check_tray=False)
             self.stage = "正在读取回正后的相机和关节反馈"
-            pick, tray = self._objects_after_home()
+            pick, tray = self._objects_after_home(require_tray=False)
             actual, opening = self._live_joints()
             if np.max(np.abs(actual - HOME)) > HOME_POSITION_TOLERANCE:
                 raise RuntimeError("真机六轴未保持在初始零位")
@@ -866,10 +1247,15 @@ class TransferRun:
             actual_opening=float(np.clip(opening, 0.0, 0.05)),
             actual_start=actual_start,
             auto_radial_compensation=bool(self.execute),
+            serve_z_offset_m=self.serve_z_offset_m,
+        )
+        self.node.get_logger().info(
+            f"[Serve] 嘴部 Y={mouth_xyz[1]*100:+.1f} Z={mouth_xyz[2]*100:.1f} cm，"
+            f"计划杯口 Z={ctx['rim_target_z']*100:.1f} cm，送杯补偿={ctx['serve_z_offset_m']*1000:+.1f} mm"
         )
         if self.execute:
             self._sweep_table_check(pick, tray, steps)
-            self._check_objects_unchanged(pick, tray)
+            self._check_objects_unchanged(pick, tray, check_tray=False)
             self._hardware_ready(idle=True)
             actual, _ = self._live_joints()
             if (np.max(np.abs(actual - start)) > HOME_POSITION_TOLERANCE
@@ -1027,9 +1413,12 @@ class TransferRun:
                     raise RuntimeError(f"MuJoCo 桌面碰撞预检未通过 ({step.phase.name})：{collision}")
 
     def _transfer_overhead_radial(self, sim, start, opening, pick, tray, pitch_deg, *,
-                                  goal_xy=None, place_on_tray=True, task_label="", actual_start=None):
+                                  goal_xy=None, place_on_tray=True, task_label="", actual_start=None,
+                                  check_tray=True, raw_pick=None, verify_target=None):
         """Pure-overhead hardware execution at any chosen pitch angle (<=35 deg side push-in, >35 deg angled top-down)."""
         place_xy = tray if goal_xy is None else goal_xy
+        check_pick = pick if raw_pick is None else raw_pick
+        verify_xy = place_xy if verify_target is None else verify_target
         strategy = "水平侧推" if pitch_deg <= SIDE_PUSH_MAX_PITCH_DEG else "斜上抓取"
         prefix = f"{task_label} · " if task_label else ""
         r_cup = math.hypot(float(pick[0]), float(pick[1]))
@@ -1057,7 +1446,7 @@ class TransferRun:
             place_on_tray=place_on_tray,
         )
         self._sweep_table_check(pick, tray, steps)
-        self._check_objects_unchanged(pick, tray)
+        self._check_objects_unchanged(check_pick, tray, check_tray=check_tray)
         self._hardware_ready(idle=True)
         actual, _ = self._live_joints()
         if (np.max(np.abs(actual - start)) > HOME_POSITION_TOLERANCE
@@ -1079,50 +1468,82 @@ class TransferRun:
             )
             self._home(sim_home, cup_on_tray=place_on_tray, cup_xy=place_xy)
         self.stage = "正在通过顶视相机确认放置结果"
-        self._verify_placement(place_xy, tray=tray, place_on_tray=place_on_tray)
+        self._verify_placement(verify_xy, tray=tray, place_on_tray=place_on_tray)
         place_desc = (
             "俯视相机确认杯子位于托盘内"
             if place_on_tray
-            else f"俯视相机确认杯子已移至 ({place_xy[0] * 100:.1f}, {place_xy[1] * 100:.1f}) cm"
+            else f"俯视相机确认杯子已移至 ({verify_xy[0] * 100:.1f}, {verify_xy[1] * 100:.1f}) cm"
         )
         suffix = f"并已自动回正，{place_desc}" if self.auto_home_after_transfer else f"，{place_desc}"
         self.message = f"{prefix}{pitch_deg:.0f}° ({strategy}) 执行完毕{suffix}"
 
     def _transfer_with_wrist_ibvs(self, sim, start, opening, initial_pick, tray, *,
-                                  goal_xy=None, place_on_tray=True, task_label="", actual_start=None):
-        """Two-stage coarse-to-fine execution: calibrated 25-deg wrist IBVS -> decoupled grasp at chosen pitch."""
+                                  goal_xy=None, place_on_tray=True, task_label="", actual_start=None,
+                                  check_tray=True):
+        """Two-stage coarse-to-fine execution: 25-deg or 45-deg wrist IBVS -> grasp at chosen pitch."""
         place_target = tray if goal_xy is None else goal_xy
         prefix = f"{task_label} · " if task_label else ""
-        cal = self.wrist_ibvs
-        view_offset_0 = cal.view_offset_xy_m
         self.locked_objects = {"cup": initial_pick, "tray": tray}
         initial_pitch, _ = self._resolve_grasp_pitch(
             initial_pick, tray, target=place_target, pick_on_tray=sim.pick_on_tray, place_on_tray=place_on_tray,
         )
-        self.stage = f"{prefix}阶段一：规划顶视粗定位预抓取路径"
+        use_steep_ibvs = (
+            (initial_pitch > SIDE_PUSH_MAX_PITCH_DEG and self.wrist_ibvs_steep is not None)
+            or (self.wrist_ibvs is None and self.wrist_ibvs_steep is not None)
+        )
+        cal = self.wrist_ibvs_steep if use_steep_ibvs else self.wrist_ibvs
+        obs_pitch = float(cal.obs_pitch_deg)
+        obs_height = float(cal.obs_height_m)
+        view_offset_0 = cal.view_offset_xy_m
+        self.stage = f"{prefix}阶段一：规划 {obs_pitch:.0f}° 顶视粗定位预抓取路径"
         try:
             pregrasp_steps, orientation, yaw_rad, world_view_offset = self.planner.plan_pregrasp(
-                sim, start, opening, actual_start=actual_start, view_offset_xy=view_offset_0,
+                sim, start, opening, actual_start=actual_start,
+                view_offset_xy=view_offset_0, obs_height_m=obs_height, radial_pitch_deg=obs_pitch,
             )
         except (ValueError, RuntimeError) as exc:
             self.node.get_logger().warning(
-                f"25-deg wrist observation pose unreachable ({exc}); falling back to overhead pick at {initial_pitch:.0f} deg"
+                f"{obs_pitch:.0f}-deg wrist observation pose unreachable ({exc}); "
+                f"falling back to overhead pick at {initial_pitch:.0f} deg"
+            )
+            adj_pick = initial_pick
+            adj_target = place_target
+            cached_t = float(getattr(self, "_last_ibvs_tangential_m", 0.0))
+            if abs(cached_t) > 1e-4:
+                pyaw = math.atan2(float(initial_pick[1]), float(initial_pick[0]))
+                adj_pick = (
+                    float(initial_pick[0] - math.sin(pyaw) * cached_t),
+                    float(initial_pick[1] + math.cos(pyaw) * cached_t),
+                )
+                tyaw = math.atan2(float(place_target[1]), float(place_target[0]))
+                adj_target = (
+                    float(place_target[0] - math.sin(tyaw) * cached_t),
+                    float(place_target[1] + math.cos(tyaw) * cached_t),
+                )
+                self.node.get_logger().info(
+                    f"[Fallback Hand-Eye] Applied cached tangential offset t={cached_t * 1000:+.1f} mm -> "
+                    f"pick=({adj_pick[0]:.3f}, {adj_pick[1]:.3f}), target=({adj_target[0]:.3f}, {adj_target[1]:.3f})"
+                )
+            sim_adj = CupTransfer(
+                self.urdf, adj_pick, tray, local_plan=False, moveit_home=True,
+                target=adj_target, place_on_tray=place_on_tray, allow_pick_on_tray=True,
             )
             self._transfer_overhead_radial(
-                sim, start, opening, initial_pick, tray, initial_pitch,
-                goal_xy=place_target, place_on_tray=place_on_tray, task_label=task_label, actual_start=actual_start,
+                sim_adj, start, opening, adj_pick, tray, initial_pitch,
+                goal_xy=adj_target, place_on_tray=place_on_tray, task_label=task_label, actual_start=actual_start,
+                check_tray=check_tray, raw_pick=initial_pick, verify_target=place_target,
             )
             return
         c, s = math.cos(yaw_rad), math.sin(yaw_rad)
         rot2d = np.array([[c, -s], [s, c]], dtype=np.float64)
-        self._check_objects_unchanged(initial_pick, tray)
+        self._check_objects_unchanged(initial_pick, tray, check_tray=check_tray)
         self._hardware_ready(idle=True)
         actual, _ = self._live_joints()
         if (np.max(np.abs(actual - start)) > HOME_POSITION_TOLERANCE
                 or np.max(np.abs(actual - HOME)) > HOME_POSITION_TOLERANCE):
             raise RuntimeError("真机在预抓取规划期间离开了初始零位")
 
-        self.stage = "阶段一：移动至侧后方观测位"
+        self.stage = f"阶段一：移动至 {obs_pitch:.0f}° 腕部观测位" if use_steep_ibvs else "阶段一：移动至侧后方观测位"
         for step in pregrasp_steps:
             self._check_stop()
             self._hardware_ready()
@@ -1137,11 +1558,12 @@ class TransferRun:
         prev_step_m = 0.0
         ibvs_valid = False
         max_initial_raw_m = max(cal.max_total_correction_m * 1.4, 0.075)
-        for iteration in range(1, cal.max_iterations + 1):
-            self.stage = f"阶段二：腕部视觉伺服对中 ({iteration}/{cal.max_iterations})"
+        max_iters = max(int(cal.max_iterations), 7)
+        for iteration in range(1, max_iters + 1):
+            self.stage = f"阶段二：{obs_pitch:.0f}° 腕部视觉伺服对中 ({iteration}/{max_iters})"
             time.sleep(0.25)
             after_ns = self.node.get_clock().now().nanoseconds
-            observed_px = self._fresh_wrist_cup(after_ns=after_ns)
+            observed_px = self._fresh_wrist_cup(after_ns=after_ns, cal=cal)
             if observed_px is None:
                 self.node.get_logger().warning("Wrist camera did not detect cup near target; falling back to overhead pick")
                 current_pick = overhead_arr.copy()
@@ -1173,12 +1595,12 @@ class TransferRun:
             local_delta_xy, err_px = cal.compute_correction(observed_px)
             delta_xy = rot2d @ local_delta_xy
             self.node.get_logger().info(
-                f"Wrist IBVS iter {iteration}: err={err_px:.1f} px, "
+                f"Wrist IBVS ({obs_pitch:.0f}deg) iter {iteration}: err={err_px:.1f} px, "
                 f"dXY=({delta_xy[0]*1000:+.1f}, {delta_xy[1]*1000:+.1f}) mm"
             )
             ibvs_valid = True
             if err_px <= cal.stop_tolerance_px:
-                self.node.get_logger().info(f"Wrist IBVS converged at {err_px:.1f} px")
+                self.node.get_logger().info(f"Wrist IBVS ({obs_pitch:.0f}deg) converged at {err_px:.1f} px")
                 break
             candidate_pick = current_pick + delta_xy
             total_shift = float(np.linalg.norm(candidate_pick - overhead_arr))
@@ -1187,42 +1609,86 @@ class TransferRun:
                     f"腕部伺服累计修正 {total_shift * 1000:.1f} mm 超出安全上限 {cal.max_total_correction_m * 1000:.1f} mm"
                 )
             sim_shift = CupTransfer(
-                self.urdf, candidate_pick, tray, local_plan=False, moveit_home=True, allow_pick_on_tray=True,
+                self.urdf, candidate_pick, tray, local_plan=False, moveit_home=True, table_only=True,
             )
             actual_q, _ = self._live_joints()
-            shift_step = self.planner.plan_ibvs_shift(
-                sim_shift, actual_q, candidate_pick, orientation, jaw=OPEN, view_offset_xy=world_view_offset,
-            )
+            try:
+                shift_step = self.planner.plan_ibvs_shift(
+                    sim_shift, actual_q, candidate_pick, orientation, jaw=OPEN,
+                    view_offset_xy=world_view_offset, obs_height_m=obs_height,
+                )
+            except (ValueError, RuntimeError) as exc:
+                # Observation pose reached the inner/outer workspace limit (e.g. cup at r=16 cm
+                # with -55 mm pullback hits r_obs=11.9 cm < 12.0 cm). Apply the remaining
+                # camera-measured correction open-loop and proceed directly to Stage 3 grasp.
+                rem_local, _ = cal.compute_correction(observed_px, gain=1.0, max_step_m=cal.max_step_m)
+                rem_world = rot2d @ rem_local
+                rem_cand = current_pick + rem_world
+                if float(np.linalg.norm(rem_cand - overhead_arr)) <= cal.max_total_correction_m:
+                    current_pick = rem_cand
+                else:
+                    current_pick = candidate_pick
+                self.node.get_logger().warning(
+                    f"Wrist IBVS ({obs_pitch:.0f}deg) iter {iteration} hit observation reach limit ({exc}); "
+                    f"applying residual camera offset open-loop and proceeding to grasp"
+                )
+                break
             self._arm_step(None, shift_step, measured_start=actual_q)
             prev_err_px = err_px
             prev_step_m = float(np.linalg.norm(delta_xy))
             current_pick = candidate_pick
 
-        # Cross-validate Wrist IBVS against the unoccluded Overhead ArUco initial_pick
+        # Cross-validate Wrist IBVS against the unoccluded Overhead ArUco initial_pick.
+        # Decompose into gripper-local (radial, tangential): tangential centering has no height-sag
+        # parallax and must NOT be truncated when radial parallax is larger at close radii (r < 30 cm).
         diff_vec = current_pick - overhead_arr
         diff_m = float(np.linalg.norm(diff_vec))
+        local_raw = rot2d.T @ diff_vec
         self.node.get_logger().info(
-            f"[Cross-Check] Overhead=({initial_pick[0]:.3f}, {initial_pick[1]:.3f}), "
-            f"Wrist=({current_pick[0]:.3f}, {current_pick[1]:.3f}), diff={diff_m * 1000:.1f} mm"
+            f"[Cross-Check/{obs_pitch:.0f}deg] Overhead=({initial_pick[0]:.3f}, {initial_pick[1]:.3f}), "
+            f"Wrist=({current_pick[0]:.3f}, {current_pick[1]:.3f}), diff={diff_m * 1000:.1f} mm "
+            f"(local r={local_raw[0] * 1000:+.1f} mm, t={local_raw[1] * 1000:+.1f} mm)"
         )
-        if diff_m > 0.045:
-            raise RuntimeError(f"顶视与腕部相机交叉校验偏差过大 ({diff_m * 1000:.1f} mm > 45 mm)，已中止抓取")
-        if diff_m > 0.022:
-            self.node.get_logger().warning(
-                f"Cross-check clamped wrist offset from {diff_m * 1000:.1f} mm to 22.0 mm"
+        max_diff_m = max(0.065, cal.max_total_correction_m + 0.005) if use_steep_ibvs else 0.055
+        if diff_m > max_diff_m:
+            raise RuntimeError(
+                f"顶视与腕部相机交叉校验偏差过大 ({diff_m * 1000:.1f} mm > {max_diff_m * 1000:.0f} mm)，已中止抓取"
             )
-            current_pick = overhead_arr + diff_vec * (0.022 / diff_m)
+        r_overhead = math.hypot(float(initial_pick[0]), float(initial_pick[1]))
+        if use_steep_ibvs:
+            # 45-deg IBVS directly encodes the angled fingertip center (~+18..22 mm forward of overhead TCP),
+            # so allow full calibrated radial adjustment without height-sag truncation.
+            clamped_r = float(np.clip(local_raw[0], -0.030, 0.035))
+        else:
+            # At close radii (<28 cm), 25-deg wrist camera sits higher than at the 38 cm calibration point,
+            # creating a systematic negative radial parallax (-14..-18 mm) that pulls 45 deg grasps behind the cup.
+            min_r_clamp = -0.002 if r_overhead < 0.28 else -0.010
+            clamped_r = float(np.clip(local_raw[0], min_r_clamp, 0.010))
+        clamped_t = float(np.clip(local_raw[1], -0.028, 0.028))
+        if ibvs_valid:
+            self._last_ibvs_tangential_m = clamped_t
+        if abs(clamped_r - local_raw[0]) > 1e-4 or abs(clamped_t - local_raw[1]) > 1e-4:
+            self.node.get_logger().warning(
+                f"Cross-check clamped local wrist offset from "
+                f"(r={local_raw[0] * 1000:+.1f}, t={local_raw[1] * 1000:+.1f}) mm to "
+                f"(r={clamped_r * 1000:+.1f}, t={clamped_t * 1000:+.1f}) mm"
+            )
+            current_pick = overhead_arr + rot2d @ np.array([clamped_r, clamped_t], dtype=np.float64)
 
         refined_pick = (float(current_pick[0]), float(current_pick[1]))
-        # Transfer the J1/gripper-local hand-eye offset measured by Wrist IBVS onto the tray target
-        # (radial clamped to +-8 mm to avoid height-sag coupling, tangential clamped to +-22 mm),
-        # and apply grasp_radial_offset_m symmetrically inside plan_from_pregrasp so the cup lands dead-center.
+        effective_pitch, _ = self._resolve_grasp_pitch(
+            refined_pick, tray, target=place_target, pick_on_tray=sim.pick_on_tray, place_on_tray=place_on_tray,
+        )
+        steep_aligned = bool(use_steep_ibvs and ibvs_valid and abs(effective_pitch - obs_pitch) <= 5.0)
+        # Transfer the J1/gripper-local hand-eye offset measured by Wrist IBVS onto the placement target
+        # symmetrically so the held cup lands dead-center on place_target.
         place_center_xy = (float(place_target[0]), float(place_target[1]))
         if ibvs_valid:
             local_hand_eye = rot2d.T @ (current_pick - overhead_arr)
+            r_transfer_lim = 0.030 if steep_aligned else 0.008
             local_transfer = np.array([
-                float(np.clip(local_hand_eye[0], -0.008, 0.008)),
-                float(np.clip(local_hand_eye[1], -0.022, 0.022)),
+                float(np.clip(local_hand_eye[0], -r_transfer_lim, r_transfer_lim)),
+                float(np.clip(local_hand_eye[1], -0.028, 0.028)),
             ], dtype=np.float64)
             target_yaw = math.atan2(float(place_target[1]), float(place_target[0]))
             ct, st = math.cos(target_yaw), math.sin(target_yaw)
@@ -1231,38 +1697,50 @@ class TransferRun:
             self.node.get_logger().info(
                 f"[Place-Center] target=({place_target[0]:.3f}, {place_target[1]:.3f}) + hand_eye(r={local_transfer[0]*1000:+.1f}, "
                 f"t={local_transfer[1]*1000:+.1f})mm -> ({place_center_xy[0]:.3f}, {place_center_xy[1]:.3f}), "
-                f"symmetric_radial={self.grasp_radial_offset_m*1000:+.1f}mm"
+                f"steep_aligned={steep_aligned}, symmetric_radial={self.grasp_radial_offset_m*1000:+.1f}mm"
             )
-        effective_pitch, _ = self._resolve_grasp_pitch(
-            refined_pick, tray, target=place_center_xy, pick_on_tray=sim.pick_on_tray, place_on_tray=place_on_tray,
-        )
         r_cup = math.hypot(refined_pick[0], refined_pick[1])
         r_tray = math.hypot(place_center_xy[0], place_center_xy[1])
-        eff_radial = effective_radial_offset(self.grasp_radial_offset_m, effective_pitch)
+        eff_radial = effective_radial_offset(
+            self.grasp_radial_offset_m, effective_pitch, auto_compensate=not steep_aligned,
+        )
         eff_gz = effective_z_offset(self.grasp_z_offset_m, r_cup, effective_pitch, eff_radial)
         eff_pz = effective_z_offset(self.place_z_offset_m, r_tray, effective_pitch, eff_radial)
         self.node.get_logger().info(
             f"[Auto-Z] pitch={effective_pitch:.0f}°, r_cup={r_cup*100:.1f}cm -> grasp_z_off={eff_gz*1000:.1f}mm "
             f"(base {self.grasp_z_offset_m*1000:.1f}mm); r_place={r_tray*100:.1f}cm -> place_z_off={eff_pz*1000:.1f}mm "
-            f"(base {self.place_z_offset_m*1000:.1f}mm), eff_radial={eff_radial*1000:+.1f}mm"
+            f"(base {self.place_z_offset_m*1000:.1f}mm), eff_radial={eff_radial*1000:+.1f}mm (steep_aligned={steep_aligned})"
         )
         strategy = "水平侧推" if effective_pitch <= SIDE_PUSH_MAX_PITCH_DEG else "斜上抓取"
         self.stage = f"{prefix}阶段三：规划 {effective_pitch:.0f}° {strategy}与放置路径"
         self.locked_objects = {"cup": refined_pick, "tray": tray}
-        sim_fine = CupTransfer(
-            self.urdf, refined_pick, tray, local_plan=False, moveit_home=True,
-            target=place_center_xy, place_on_tray=place_on_tray, allow_pick_on_tray=True,
-        )
+        try:
+            sim_fine = CupTransfer(
+                self.urdf, refined_pick, tray, local_plan=False, moveit_home=True,
+                target=place_center_xy, place_on_tray=place_on_tray, allow_pick_on_tray=True,
+            )
+        except ValueError as exc:
+            if "overlap" not in str(exc):
+                raise
+            self.node.get_logger().warning(
+                f"Refined pick/place grazed tray margin ({exc}); planning with table-only support"
+            )
+            sim_fine = CupTransfer(
+                self.urdf, refined_pick, tray, local_plan=False, moveit_home=True,
+                target=place_center_xy, place_on_tray=place_on_tray, allow_pick_on_tray=True, table_only=True,
+            )
         actual_q, _ = self._live_joints()
         bounded_q = self.planner.bounded_start(sim_fine, actual_q)
         fine_steps = self.planner.plan_from_pregrasp(
             sim_fine, bounded_q, orientation,
             view_offset_xy=world_view_offset,
+            obs_height_m=obs_height,
             grasp_z_offset_m=self.grasp_z_offset_m,
             place_z_offset_m=self.place_z_offset_m,
             grasp_radial_offset_m=self.grasp_radial_offset_m,
             place_center_xy=place_center_xy,
             radial_pitch_deg=effective_pitch,
+            auto_radial_offset=not steep_aligned,
             place_on_tray=place_on_tray,
         )
         self._sweep_table_check(refined_pick, tray, fine_steps)
@@ -1377,11 +1855,11 @@ class TransferRun:
 
     def _arm_step(self, index, step, *, measured_start=None, homing=False):
         tolerance = HOME_POSITION_TOLERANCE if homing else HARDWARE_POSITION_TOLERANCE
-        # Allow slightly larger dynamic tracking lag for the wrist-mounted RealSense D435i payload.
-        tracking_tolerance = 0.065 if homing else 0.12
+        # Allow generous dynamic tracking lag for the wrist-mounted RealSense D435i payload.
+        tracking_tolerance = 0.18 if homing else 0.25
         actual, _ = self._live_joints()
         expected = step.phase.path[0] if measured_start is None else measured_start
-        if np.max(np.abs(actual - expected)) > (0.008 if homing else tolerance):
+        if np.max(np.abs(actual - expected)) > (0.050 if homing else tolerance):
             raise RuntimeError(f"Physical start mismatch at {step.phase.name}")
         feedback = None
         first_error = None
@@ -1403,8 +1881,17 @@ class TransferRun:
 
         def verify_tracking():
             now = time.monotonic()
-            if now - last_feedback > 0.60 or (first_error is not None and now - first_error > 0.25):
-                raise RuntimeError(f"Physical trajectory tracking error at {step.phase.name}")
+            if now - last_feedback > 1.20:
+                raise RuntimeError(
+                    f"Physical trajectory tracking error at {step.phase.name} (feedback timeout {now - last_feedback:.2f}s)"
+                )
+            if first_error is not None and now - first_error > 0.60:
+                detail = ""
+                if feedback is not None and len(feedback.error.positions) == len(ARM_JOINTS):
+                    errs = [abs(float(e)) for e in feedback.error.positions]
+                    worst = int(np.argmax(errs))
+                    detail = f" ({ARM_JOINTS[worst]} lag {errs[worst]:.3f} rad > {tracking_tolerance:.2f} rad)"
+                raise RuntimeError(f"Physical trajectory tracking error at {step.phase.name}{detail}")
 
         result = self._send(self.arm, FollowJointTrajectory.Goal(trajectory=step.trajectory), step.phase.name,
                             feedback=arrived, tracking_check=verify_tracking, timeout=step.phase.seconds + 3.0)

@@ -23,7 +23,7 @@ from .physics import ARM_JOINTS, CLOSED, CUP_HEIGHT, CUP_RIM_RADIUS, FINGERS, GR
 CUP_ID = "assistive_cup"
 HEAD_ID = "assistive_head"
 NECK_ID = "assistive_neck"
-TOUCH_LINKS = ("finger_left_link", "finger_right_link")
+TOUCH_LINKS = ("finger_left_link", "finger_right_link", "end_link")
 ATTACH_LINK = "end_link"
 ARM_SCALE = 0.10
 MIN_SPEED_SCALE = 0.5
@@ -33,13 +33,22 @@ MAX_MOUTH_SAFETY_DIST_M = 0.18
 DEFAULT_MOUTH_SAFETY_DIST_M = 0.10
 NEAR_FACE_PRE_BACKOFF_M = 0.08
 NEAR_FACE_MAX_JOINT_SPEED = 0.18  # rad/s hard cap inside near-face zone
-START_TOLERANCE = 0.002
+START_TOLERANCE = 0.08
 J3_INDEX = ARM_JOINTS.index("joint3")
-J3_UPPER_FEEDBACK_TOLERANCE = 0.065  # rad above the DM model's folded stop
+J3_UPPER_FEEDBACK_TOLERANCE = 0.15  # rad above the DM model's folded stop
 # The DM SRDF's arm/home state has six zero positions.
 HOME = np.zeros(len(ARM_JOINTS))
-HOME_RECOVERY_WINDOW = 0.45  # rad
-HOME_RECOVERY_DEPTHS = {("link2", "link4"): 0.015, ("link2", "link5"): 0.018, ("link4", "link6"): 0.008}
+HOME_RECOVERY_WINDOW = 1.20  # rad
+HOME_RECOVERY_DEPTHS = {
+    ("link1", "link3"): 0.025,
+    ("link1", "link4"): 0.025,
+    ("link1", "link5"): 0.030,
+    ("link2", "link4"): 0.035,
+    ("link2", "link5"): 0.035,
+    ("link2", "link6"): 0.025,
+    ("link3", "link5"): 0.025,
+    ("link4", "link6"): 0.025,
+}
 HOME_DEPTH_VARIATION = 0.0005  # m, variation between triangle contacts
 HOME_SAMPLE_STEP = 0.005  # rad
 HOME_SPEED = 0.10  # rad/s
@@ -81,33 +90,39 @@ def _shift_radial(xy, offset_m):
 
 
 def effective_radial_offset(user_radial_offset_m, pitch_deg, *, auto_compensate=True):
-    """Auto-add forward grasp/place depth only for steep pitches (>25 deg) on hardware; keep 25 deg side-push clear of crossbar."""
+    """Auto-add +22 mm forward reach at >=45 deg on hardware so the angled fingertip pad center
+    wraps around the cup center instead of closing behind the back wall; keep 25 deg side-push at 0 mm."""
     pitch = float(pitch_deg)
     auto_off = 0.0
     if auto_compensate and pitch > DEFAULT_RADIAL_PITCH_DEG:
-        auto_off = 0.015 * min(1.0, (pitch - DEFAULT_RADIAL_PITCH_DEG) / 20.0)
+        auto_off = 0.022 * min(1.0, (pitch - DEFAULT_RADIAL_PITCH_DEG) / 20.0)
     return float(user_radial_offset_m) + auto_off
 
 
 def effective_z_offset(base_z_offset_m, radius_m, pitch_deg, radial_offset_m=0.0, *, sag_compensate=True):
-    """Auto-adjust gravity-sag Z offset by target radius and steep-pitch radial slope.
+    """Auto-adjust gravity-sag Z offset by target radius and steep-pitch geometry.
 
-    Hardware calibration (e.g. 45 mm) is referenced at r_ref = 0.40 m (25 deg), where J2 gravity
-    torque is high (~6-7 Nm). At closer radii (e.g. 20 cm), J2 stands upright (~0 Nm) so gravity
-    sag drops by ~18-20 mm; at steeper pitches (>25 deg), positive radial offset also lifts the
-    tilted finger line above the cup center by radial_offset * (tan(pitch) - tan(25 deg)).
+    Hardware calibration (45 mm) is referenced at r_ref = 0.40 m (25 deg). At close radii
+    (20-26 cm) J2 stands upright so gravity sag is ~18-20 mm lower, and at >=45 deg the
+    angled fingertips need ~8 mm deeper descent to grip the middle of the cup body.
     """
     base = float(base_z_offset_m)
     if base <= 0.0 or not sag_compensate:
         return base
     r = max(0.10, float(radius_m))
-    sag_scale = max(0.52, min(1.10, 0.46 + 0.54 * (r / 0.40) ** 2))
+    sag_scale = max(0.50, min(1.08, 0.44 + 0.56 * (r / 0.40) ** 2))
     z_scaled = base * sag_scale
     pitch_drop = 0.0
-    if float(radial_offset_m) > 0.0 and float(pitch_deg) > DEFAULT_RADIAL_PITCH_DEG:
-        tan_diff = math.tan(math.radians(float(pitch_deg))) - math.tan(math.radians(DEFAULT_RADIAL_PITCH_DEG))
-        pitch_drop = min(0.015, float(radial_offset_m) * max(0.0, tan_diff))
-    return max(0.012, z_scaled - pitch_drop)
+    if float(pitch_deg) > DEFAULT_RADIAL_PITCH_DEG:
+        pitch_drop = 0.008 * min(1.0, (float(pitch_deg) - DEFAULT_RADIAL_PITCH_DEG) / 20.0)
+    return max(0.015, z_scaled - pitch_drop)
+
+
+def validate_serve_z_offset(value):
+    offset = float(value)
+    if not -0.08 <= offset <= 0.08:
+        raise ValueError("serve_z_offset_m 须在 -0.08~0.08 m 之间")
+    return offset
 
 
 def _high_heights(grasp_z, place_z):
@@ -354,7 +369,7 @@ class MoveItTransfer:
     def _check_start(self, q, jaw):
         result = self._state_validity(q, jaw)
         if not result.valid:
-            if np.max(np.abs(np.asarray(q) - HOME)) <= HOME_RECOVERY_WINDOW and self._recovery_contacts(result):
+            if np.max(np.abs(np.asarray(q)[2:5] - HOME[2:5])) <= HOME_RECOVERY_WINDOW and self._recovery_contacts(result):
                 return
             contacts = sorted({" / ".join(sorted((c.contact_body_1, c.contact_body_2))) for c in result.contacts})
             raise RuntimeError("MoveIt 起始姿态碰撞：" + "; ".join(contacts) if contacts else "MoveIt 起始姿态无效")
@@ -428,6 +443,36 @@ class MoveItTransfer:
             return np.array([start, start, HOME]), [0.0, 0.5, 0.5 + duration]
         return np.array([start, HOME]), [0.0, duration]
 
+    def _unpinch_folded_start(self, sim, actual, start, jaw, initial):
+        """Clear a shallow folded-home self-contact (e.g. link2/link5 0.7 mm when joint1/joint2/joint6
+        are away from zero) by gently opening joint3/joint4 in place while keeping joint1/joint2/joint6 fixed."""
+        initial_depths = self._recovery_contacts(initial)
+        if not initial_depths or np.max(np.abs(actual[2:5] - HOME[2:5])) > HOME_RECOVERY_WINDOW:
+            raise RuntimeError(f"回正起点超出自碰撞容差范围：{self._contact_details(initial) or '姿态无效'}")
+        limits = np.array([sim.model.joint(name).range for name in ARM_JOINTS])
+        candidates = (
+            np.array([start[0], start[1], min(start[2], -0.05), min(start[3], -0.05), 0.0, start[5]]),
+            np.array([start[0], start[1], min(start[2], -0.10), min(start[3], -0.10), 0.0, start[5]]),
+            np.array([start[0], start[1], min(start[2], -0.18), min(start[3], -0.15), 0.0, 0.0]),
+            np.array([start[0], start[1], min(start[2], -0.30), min(start[3], -0.25), 0.0, 0.0]),
+        )
+        last_reason = self._contact_details(initial) or "姿态无效"
+        for cand in candidates:
+            q_clear = np.clip(cand, limits[:, 0], limits[:, 1])
+            ok = True
+            for q in (*self._samples(actual, start)[1:], *self._samples(start, q_clear)[1:]):
+                result = self._state_validity(q, jaw)
+                if result.valid:
+                    continue
+                contacts = self._recovery_contacts(result)
+                if not contacts or any(depth > HOME_RECOVERY_DEPTHS[pair] for pair, depth in contacts.items()):
+                    last_reason = self._contact_details(result) or "姿态无效"
+                    ok = False
+                    break
+            if ok and self._state_validity(q_clear, jaw).valid:
+                return q_clear
+        raise RuntimeError(f"回正起点展开解困失败：{last_reason}")
+
     def plan_home(self, sim, actual, jaw, *, table_only=False, cup_on_tray=False, cup_xy=None):
         start = self.bounded_start(sim, actual)
         original = self._allowed_collisions()
@@ -447,26 +492,107 @@ class MoveItTransfer:
             self._commit(world, acm=mounted)
             self._check_start(HOME, jaw)
             initial = self._state_validity(actual, jaw)
+            unpinch_prefix = None
+            plan_start = start
             if not initial.valid:
-                path, times = self._recovery_path(actual, start, jaw, initial)
-                if table_only or cup_on_tray:
-                    times = [2 * stamp for stamp in times]
-                min_home_time = max(1.0, 2.0 / float(np.clip(self.speed_scale, MIN_SPEED_SCALE, MAX_SPEED_SCALE)))
-                step = self._timed_step("Home", path, times, jaw, min_home_time)
+                if np.max(np.abs(actual - HOME)) <= HOME_RECOVERY_WINDOW:
+                    path, times = self._recovery_path(actual, start, jaw, initial)
+                    if table_only or cup_on_tray:
+                        times = [2 * stamp for stamp in times]
+                    min_home_time = max(1.0, 2.0 / float(np.clip(self.speed_scale, MIN_SPEED_SCALE, MAX_SPEED_SCALE)))
+                    step = self._timed_step("Home", path, times, jaw, min_home_time)
+                    data = mujoco.MjData(sim.model)
+                    data.qpos[sim.finger_qpos] = (jaw, -jaw)
+                    sweep = [actual, *step.phase.path]
+                    for first, last in zip(sweep, sweep[1:]):
+                        if collision := sim.sweep_collision(
+                            self._samples(first, last), data, environment_only=True,
+                        ):
+                            raise RuntimeError(f"MuJoCo 回正路径碰撞：{collision}")
+                    return step
+                q_clear = self._unpinch_folded_start(sim, actual, start, jaw, initial)
+                unpinch_prefix = (start, q_clear)
+                plan_start = q_clear
             else:
                 if not np.array_equal(actual, start):
                     for q in self._samples(actual, start)[1:]:
                         self._check_start(q, jaw)
-                if np.max(np.abs(start - HOME)) < 1e-4:
-                    step = self._timed_step("Home", (start, HOME), [0.0, 0.3], jaw, 0.3, hold_tail=0.04)
-                else:
-                    planned, _offsets = self._segment(start, HOME, jaw, "Home")
-                    raw_path = [start, *planned[1:], HOME]
-                    scale = float(np.clip(self.speed_scale, MIN_SPEED_SCALE, MAX_SPEED_SCALE))
-                    min_home_time = max(1.0, (2.2 if (table_only or cup_on_tray) else 1.6) / scale)
-                    max_vel = float(np.clip((0.40 if (table_only or cup_on_tray) else 0.50) * scale, 0.20, 1.10))
-                    smooth_pts, smooth_times = self._retime_continuous(raw_path, min_home_time, max_joint_speed=max_vel)
-                    step = self._timed_step("Home", smooth_pts, smooth_times, jaw, min_home_time, hold_tail=0.04)
+            if unpinch_prefix is None and np.max(np.abs(plan_start - HOME)) < 1e-4:
+                step = self._timed_step("Home", (start, HOME), [0.0, 0.3], jaw, 0.3, hold_tail=0.04)
+            else:
+                scale = float(np.clip(self.speed_scale, MIN_SPEED_SCALE, MAX_SPEED_SCALE))
+                min_home_time = max(1.0, (2.2 if (table_only or cup_on_tray) else 1.6) / scale)
+                max_vel = float(np.clip((0.40 if (table_only or cup_on_tray) else 0.50) * scale, 0.20, 1.10))
+                data = mujoco.MjData(sim.model)
+                data.qpos[sim.finger_qpos] = (jaw, -jaw)
+                if unpinch_prefix is not None:
+                    for first, last in ((actual, start), unpinch_prefix):
+                        if collision := sim.sweep_collision(
+                            self._samples(first, last), data, environment_only=True,
+                        ):
+                            raise RuntimeError(f"MuJoCo 回正展开路径碰撞：{collision}")
+                pre_home = np.array([0.0, -0.35, -0.35, -0.15, 0.0, 0.0])
+                last_error = None
+                step = None
+                for attempt in range(3):
+                    try:
+                        if attempt < 2:
+                            planned, _offsets = self._segment(plan_start, HOME, jaw, "Home")
+                            main_path = [plan_start, *planned[1:], HOME]
+                        else:
+                            if not self._state_validity(pre_home, jaw).valid:
+                                break
+                            leg1, _ = self._segment(plan_start, pre_home, jaw, "HomePre")
+                            leg2, _ = self._segment(pre_home, HOME, jaw, "Home")
+                            main_path = [plan_start, *leg1[1:], *leg2[1:], HOME]
+                    except RuntimeError as exc:
+                        last_error = str(exc)
+                        continue
+                    collision = None
+                    # MoveIt exact triangle meshes already validated robot self-collision along main_path;
+                    # check MuJoCo strictly for table/cup/environment collisions to avoid convex-hull false positives.
+                    for first, last in zip(main_path, main_path[1:]):
+                        if collision := sim.sweep_collision(
+                            self._samples(first, last), data, environment_only=True,
+                        ):
+                            break
+                    if collision is not None:
+                        last_error = f"MuJoCo 回正路径碰撞：{collision}"
+                        continue
+                    raw_path = [start, *main_path] if unpinch_prefix is not None else main_path
+                    smooth_pts, smooth_times = self._retime_continuous(
+                        raw_path, min_home_time, max_joint_speed=max_vel
+                    )
+                    cand = self._timed_step("Home", smooth_pts, smooth_times, jaw, min_home_time, hold_tail=0.04)
+                    sweep = [actual, *cand.phase.path]
+                    for first, last in zip(sweep, sweep[1:]):
+                        if collision := sim.sweep_collision(
+                            self._samples(first, last), data, environment_only=True,
+                        ):
+                            break
+                    if collision is None:
+                        step = cand
+                        break
+                    last_error = f"MuJoCo 回正路径碰撞：{collision}"
+                if step is None:
+                    # Final slow direct homing fallback if OMPL struggled, still strictly verified
+                    # against table/environment collisions in MuJoCo.
+                    raw_fallback = [start, HOME] if unpinch_prefix is None else [start, plan_start, HOME]
+                    smooth_pts, smooth_times = self._retime_continuous(
+                        raw_fallback, min_home_time * 1.4, max_joint_speed=min(0.30, max_vel),
+                    )
+                    cand = self._timed_step("Home", smooth_pts, smooth_times, jaw, min_home_time * 1.4, hold_tail=0.04)
+                    sweep = [actual, *cand.phase.path]
+                    env_col = None
+                    for first, last in zip(sweep, sweep[1:]):
+                        if env_col := sim.sweep_collision(
+                            self._samples(first, last), data, environment_only=True,
+                        ):
+                            break
+                    if env_col is None:
+                        return cand
+                    raise RuntimeError(last_error or f"MuJoCo 回正路径碰撞：{env_col}")
+                return step
             data = mujoco.MjData(sim.model)
             data.qpos[sim.finger_qpos] = (jaw, -jaw)
             sweep = [actual, *step.phase.path]
@@ -749,7 +875,9 @@ class MoveItTransfer:
             sweep_data.qpos[sim.finger_qpos] = (jaw, -jaw)
             sweep = [actual, *step.phase.path]
             for first, last in zip(sweep, sweep[1:]):
-                if collision := sim.sweep_collision(self._samples(first, last), sweep_data):
+                if collision := sim.sweep_collision(
+                    self._samples(first, last), sweep_data, environment_only=True,
+                ):
                     raise RuntimeError(f"MuJoCo 腕部微调路径碰撞：{collision}")
             return step
         finally:
@@ -760,7 +888,8 @@ class MoveItTransfer:
                            grasp_radial_offset_m=0.0, place_center_xy=None,
                            radial_pitch_deg=DEFAULT_RADIAL_PITCH_DEG, from_home=False,
                            actual_opening=OPEN, actual_start=None,
-                           auto_radial_compensation=True, place_on_tray=None):
+                           auto_radial_compensation=True, auto_radial_offset=None,
+                           place_on_tray=None):
         """Plan grasp and placement at radial_pitch_deg (<=35 deg side push-in, >35 deg angled top-down)."""
         pitch_deg = float(radial_pitch_deg)
         if not MIN_GRASP_PITCH_DEG <= pitch_deg <= MAX_GRASP_PITCH_DEG:
@@ -783,8 +912,11 @@ class MoveItTransfer:
 
         # Apply effective_radial_offset symmetrically at both grasp and place so the held cup's centerline
         # lands dead-center on the target, while 25 deg side-push adds 0 mm auto push to stay clear of the crossbar.
+        # When 45 deg steep IBVS has already centered the real 45 deg fingertips on the cup, auto_radial_offset=False
+        # suppresses the +22 mm fallback push while keeping sag_compensate active for Z heights.
+        radial_auto = auto_radial_compensation if auto_radial_offset is None else bool(auto_radial_offset)
         eff_radial = effective_radial_offset(
-            grasp_radial_offset_m, pitch_deg, auto_compensate=auto_radial_compensation,
+            grasp_radial_offset_m, pitch_deg, auto_compensate=radial_auto,
         )
         pick_tcp_xy = _shift_radial(sim.pick, eff_radial)
         default_place = getattr(sim, "target", sim.tray)
@@ -916,6 +1048,7 @@ class MoveItTransfer:
         actual_opening=OPEN,
         actual_start=None,
         auto_radial_compensation=True,
+        serve_z_offset_m=0.0,
     ):
         """Plan picking the cup and delivering it upright to the mouth with near-face speed/distance limits."""
         pitch_deg = float(radial_pitch_deg)
@@ -957,12 +1090,15 @@ class MoveItTransfer:
         pick_high_z = max(0.190, grasp_z + 0.065)
 
         serve_tcp_xy = _shift_radial((cup_serve_x, cup_serve_y), eff_radial)
-        r_serve = math.hypot(cup_serve_x, cup_serve_y)
-        serve_z_off = effective_z_offset(
-            grasp_z_offset_m, r_serve, pitch_deg, eff_radial, sag_compensate=auto_radial_compensation,
-        )
-        # Align cup rim ~1.5 cm below mouth center for safe drinking / straw access.
-        serve_tcp_z = float(np.clip(mz - 0.015 - (CUP_HEIGHT - GRASP_HEIGHT) + serve_z_off, 0.14, 0.38))
+        # Use the same cup-to-TCP geometry as the attached collision object. On
+        # hardware, table sag compensation does not change where the cup is held.
+        attached_cup_z = pick_base_z + CUP_HEIGHT / 2 + (eff_grasp_z_off if auto_radial_compensation else 0.0)
+        rim_above_tcp = attached_cup_z + CUP_HEIGHT / 2 - grasp_z
+        serve_z_off = validate_serve_z_offset(serve_z_offset_m)
+        rim_target_z = mz - 0.015 + serve_z_off
+        serve_tcp_z = rim_target_z - rim_above_tcp
+        if not 0.14 <= serve_tcp_z <= 0.64:
+            raise RuntimeError(f"送杯目标高度 {serve_tcp_z * 100:.1f} cm 超出 14~64 cm，无法对齐杯口")
         pre_cup_x = max(0.18, cup_serve_x - NEAR_FACE_PRE_BACKOFF_M)
         pre_tcp_xy = _shift_radial((pre_cup_x, cup_serve_y), eff_radial)
 
@@ -1019,9 +1155,6 @@ class MoveItTransfer:
             q = steps[-1].phase.path[-1]
             steps.append(hold("Grasp", 1.5, q, OPEN, CLOSED))
 
-            attached_cup_z = (
-                pick_base_z + CUP_HEIGHT / 2 + (eff_grasp_z_off if auto_radial_compensation else 0.0)
-            )
             cup_center = np.array((*sim.pick, attached_cup_z))
             tcp_offset = np.array((-0.016, 0.0, 0.0))
             attached_local_pos = tcp_offset + grasp_ori.T @ (cup_center - pick)
@@ -1034,14 +1167,26 @@ class MoveItTransfer:
 
             steps.append(at("Lift", pick, pick_high, grasp_ori, CLOSED, 2.2, 4, q))
 
-            serve_seed = np.array([serve_yaw, -0.60, -0.75, 0.30, 0.0, 0.0])
-            try:
-                pre_mouth_q = sim._solve(pre_mouth, serve_ori, serve_seed, data, limits)
-                _ = sim._solve(serve_mouth, serve_ori, pre_mouth_q, data, limits)
-            except ValueError as exc:
+            serve_seeds = (
+                np.array([serve_yaw, -0.60, -0.75, 0.30, 0.0, 0.0]),
+                np.array([serve_yaw, -0.35, -0.35, 0.30, 0.0, 0.0]),
+                np.array([serve_yaw, -0.85, -0.40, 0.20, 0.0, 0.0]),
+                np.array([serve_yaw, -0.20, -0.15, 0.10, 0.0, 0.0]),
+            )
+            pre_mouth_q = None
+            last_ik_exc = None
+            for serve_seed in serve_seeds:
+                try:
+                    cand_pre = sim._solve(pre_mouth, serve_ori, serve_seed, data, limits)
+                    _ = sim._solve(serve_mouth, serve_ori, cand_pre, data, limits)
+                    pre_mouth_q = cand_pre
+                    break
+                except ValueError as exc:
+                    last_ik_exc = exc
+            if pre_mouth_q is None:
                 raise RuntimeError(
-                    f"嘴部位置 ({mx * 100:.1f}, {my * 100:.1f}, {mz * 100:.1f}) cm 超出机械臂可达范围，请将假人头部移近或调整高度"
-                ) from exc
+                    f"嘴部位置 ({mx * 100:.1f}, {my * 100:.1f}, {mz * 100:.1f}) cm 超出机械臂物理可达范围，请将头部稍移近或调整高度"
+                ) from last_ik_exc
             steps.append(self._motion_step("TransferToMouth", steps[-1].phase.path[-1], [pre_mouth_q], CLOSED, 2.8))
             steps.append(at(
                 "NearFaceApproach", pre_mouth, serve_mouth, serve_ori, CLOSED, 2.6, 4, pre_mouth_q, near_face=True,
@@ -1053,6 +1198,8 @@ class MoveItTransfer:
                 "safety_dist_m": safety_dist,
                 "pre_mouth": pre_mouth.tolist(),
                 "serve_mouth": serve_mouth.tolist(),
+                "rim_target_z": rim_target_z,
+                "serve_z_offset_m": serve_z_off,
                 "serve_ori": serve_ori.tolist(),
                 "pitch_deg": pitch_deg,
                 "return_xy": (float(sim.pick[0]), float(sim.pick[1])),
@@ -1169,3 +1316,59 @@ class MoveItTransfer:
                 original,
                 cleanup=True,
             )
+
+    def plan_head_observe(
+        self,
+        sim,
+        actual,
+        actual_opening,
+        *,
+        observe_xyz=(0.18, 0.0, 0.38),
+        observe_pitch_deg=-12.0,
+        observe_yaw_deg=0.0,
+        table_only=True,
+    ):
+        """Plan smooth collision-checked motion from current joints to the high front-facing head observation pose."""
+        start = self.bounded_start(sim, actual)
+        original = self._allowed_collisions()
+        mounted = self._allow_contacts(deepcopy(original), [("base_link", "assistive_table")])
+        support = self._support(sim)
+        if table_only:
+            world = [obj for obj in support if obj.id == "assistive_table"]
+        else:
+            pick_base_z = TRAY_FLOOR if getattr(sim, "pick_on_tray", False) else 0.0
+            world = [*support, _cup("base_link", (*sim.pick, pick_base_z + CUP_HEIGHT / 2))]
+        try:
+            self._commit(world, acm=mounted)
+            if not np.array_equal(actual, start):
+                self._check_start(actual, actual_opening)
+            self._check_start(start, actual_opening)
+            orientation = Rotation.from_euler(
+                "ZY", [float(observe_yaw_deg), float(observe_pitch_deg)], degrees=True
+            ).as_matrix()
+            limits = np.array([sim.model.joint(name).range for name in ARM_JOINTS])
+            data = mujoco.MjData(sim.model)
+            data.qpos[sim.finger_qpos] = (actual_opening, -actual_opening)
+            seed = np.array([math.radians(float(observe_yaw_deg)), -0.15, -0.60, 0.30, 0.0, 0.0])
+            target_q = sim._solve(np.asarray(observe_xyz, dtype=float), orientation, seed, data, limits)
+            if np.max(np.abs(start - target_q)) < 0.025:
+                return [], target_q
+
+            # Prefer a direct, collision-checked planar joint interpolation over randomized OMPL detours
+            # so lifting the wrist RealSense D435i payload stays smooth and predictable.
+            direct = self._samples(start, target_q)
+            direct_ok = all(self._state_validity(q, actual_opening).valid for q in direct[1:])
+            if direct_ok:
+                points = [np.asarray(q, dtype=float) for q in direct]
+            else:
+                path, _ = self._segment(start, target_q, actual_opening, "HeadObserve")
+                points = [np.asarray(start, dtype=float), *[np.asarray(q, dtype=float) for q in path[1:]]]
+
+            scale = float(np.clip(self.speed_scale, MIN_SPEED_SCALE, MAX_SPEED_SCALE))
+            min_time = max(2.2, 3.5 / scale)
+            max_vel = float(np.clip(0.40 * scale, 0.22, 0.55))
+            smooth_pts, smooth_times = self._retime_continuous(points, min_time, max_joint_speed=max_vel)
+            step = self._timed_step("HeadObserve", smooth_pts, smooth_times, actual_opening, min_time, hold_tail=0.25)
+            return [step], target_q
+        finally:
+            self._commit([_remove(obj.id) for obj in world], [], original, cleanup=True)

@@ -35,6 +35,7 @@ class WristCupDetector:
         min_area_px: float = 900.0,
         roi: tuple[float, float, float, float] = (0.05, 0.05, 0.95, 0.95),
         target_px: tuple[float, float] | None = None,
+        extra_targets_px: tuple[tuple[float, float], ...] = (),
         max_target_dist_px: float = 200.0,
     ):
         self.hsv_lower = np.asarray(hsv_lower, dtype=np.uint8)
@@ -42,6 +43,13 @@ class WristCupDetector:
         self.min_area_px = float(min_area_px)
         self.roi = roi
         self.target_px = (float(target_px[0]), float(target_px[1])) if target_px is not None else None
+        targets = []
+        if self.target_px is not None:
+            targets.append(self.target_px)
+        for pt in extra_targets_px:
+            if pt is not None:
+                targets.append((float(pt[0]), float(pt[1])))
+        self.targets_px = tuple(targets)
         self.max_target_dist_px = float(max_target_dist_px)
 
     def detect(self, frame: np.ndarray) -> WristCupDetection | None:
@@ -84,8 +92,8 @@ class WristCupDetector:
                 continue
             cx = moments["m10"] / moments["m00"] + x1
             cy = moments["m01"] / moments["m00"] + y1
-            if self.target_px is not None:
-                dist = math.hypot(cx - self.target_px[0], cy - self.target_px[1])
+            if self.targets_px:
+                dist = min(math.hypot(cx - tx, cy - ty) for tx, ty in self.targets_px)
                 if self.max_target_dist_px > 0.0 and dist > self.max_target_dist_px:
                     continue
                 score = area / (1.0 + (dist / 45.0) ** 2)
@@ -126,6 +134,8 @@ class WristIBVSCalibration:
     max_iterations: int = 4
     fit_rms_mm: float = 0.0
     view_offset_xy_m: tuple[float, float] = (0.0, 0.0)
+    obs_pitch_deg: float = 25.0
+    obs_height_m: float = 0.175
 
     def __post_init__(self):
         matrix = np.asarray(self.pixel_to_base_xy, dtype=np.float64)
@@ -206,6 +216,8 @@ class WristIBVSCalibration:
                 float(data.get("view_offset_xy_m", (0.0, 0.0))[0]),
                 float(data.get("view_offset_xy_m", (0.0, 0.0))[1]),
             ),
+            obs_pitch_deg=float(data.get("obs_pitch_deg", 25.0)),
+            obs_height_m=float(data.get("obs_height_m", 0.175)),
         )
 
     def as_dict(self) -> dict:
@@ -220,6 +232,8 @@ class WristIBVSCalibration:
             "max_iterations": self.max_iterations,
             "fit_rms_mm": round(self.fit_rms_mm, 3),
             "view_offset_xy_m": [round(self.view_offset_xy_m[0], 4), round(self.view_offset_xy_m[1], 4)],
+            "obs_pitch_deg": round(float(self.obs_pitch_deg), 1),
+            "obs_height_m": round(float(self.obs_height_m), 4),
         }
 
 
@@ -229,6 +243,7 @@ def annotate_wrist(
     calibration: WristIBVSCalibration | None = None,
     *,
     max_target_dist_px: float | None = None,
+    steep_calibration: WristIBVSCalibration | None = None,
 ) -> np.ndarray:
     """Draw wrist cup detection and IBVS alignment reticle."""
     vis = frame.copy()
@@ -238,6 +253,12 @@ def annotate_wrist(
         cv2.circle(vis, (tx, ty), int(round(calibration.stop_tolerance_px)), (0, 215, 255), 1, cv2.LINE_AA)
         if max_target_dist_px is not None and max_target_dist_px > 0.0:
             cv2.circle(vis, (tx, ty), int(round(max_target_dist_px)), (160, 160, 90), 1, cv2.LINE_AA)
+    if steep_calibration is not None:
+        sx, sy = int(round(steep_calibration.target_px[0])), int(round(steep_calibration.target_px[1]))
+        cv2.drawMarker(vis, (sx, sy), (255, 200, 60), cv2.MARKER_CROSS, 22, 2, cv2.LINE_AA)
+        cv2.circle(vis, (sx, sy), int(round(steep_calibration.stop_tolerance_px)), (255, 200, 60), 1, cv2.LINE_AA)
+        cv2.putText(vis, f"{steep_calibration.obs_pitch_deg:.0f}d", (sx + 10, sy - 8),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 200, 60), 1, cv2.LINE_AA)
 
     status = "WRIST CUP: NOT FOUND"
     color = (60, 80, 255)
@@ -248,13 +269,24 @@ def annotate_wrist(
         cv2.rectangle(vis, (x, y), (x + bw, y + bh), (60, 235, 95), 1)
         cv2.drawMarker(vis, (cx, cy), (60, 235, 95), cv2.MARKER_TILTED_CROSS, 20, 2, cv2.LINE_AA)
         color = (60, 235, 95)
-        if calibration is not None:
-            delta_xy, err_px = calibration.compute_correction(detection.center_px, gain=1.0, max_step_m=1.0)
-            tx, ty = int(round(calibration.target_px[0])), int(round(calibration.target_px[1]))
-            cv2.arrowedLine(vis, (cx, cy), (tx, ty), (0, 215, 255), 2, tipLength=0.25)
-            aligned = err_px <= calibration.stop_tolerance_px
+        active_cal = calibration
+        if steep_calibration is not None and (
+            active_cal is None
+            or math.hypot(detection.center_px[0] - steep_calibration.target_px[0],
+                          detection.center_px[1] - steep_calibration.target_px[1])
+            < math.hypot(detection.center_px[0] - active_cal.target_px[0],
+                         detection.center_px[1] - active_cal.target_px[1])
+        ):
+            active_cal = steep_calibration
+        if active_cal is not None:
+            delta_xy, err_px = active_cal.compute_correction(detection.center_px, gain=1.0, max_step_m=1.0)
+            tx, ty = int(round(active_cal.target_px[0])), int(round(active_cal.target_px[1]))
+            arrow_color = (255, 200, 60) if active_cal is steep_calibration else (0, 215, 255)
+            cv2.arrowedLine(vis, (cx, cy), (tx, ty), arrow_color, 2, tipLength=0.25)
+            aligned = err_px <= active_cal.stop_tolerance_px
+            tag = f"{active_cal.obs_pitch_deg:.0f}d" if steep_calibration is not None else "WRIST"
             status = (
-                f"WRIST {'ALIGNED' if aligned else 'OFFSET'}: err={err_px:.1f}px  "
+                f"{tag} {'ALIGNED' if aligned else 'OFFSET'}: err={err_px:.1f}px  "
                 f"dXY=({delta_xy[0]*1000:+.1f}, {delta_xy[1]*1000:+.1f})mm"
             )
         else:

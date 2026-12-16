@@ -1,6 +1,7 @@
 #include <QApplication>
 #include <QComboBox>
 #include <QDoubleSpinBox>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
@@ -43,6 +44,7 @@ int main(int argc, char **argv) {
     auto cup_json_status = node->create_publisher<std_msgs::msg::String>(
       "/cup_transfer/status", rclcpp::QoS(1).transient_local());
     bool home_received = false;
+    bool scan_serve_received = false, scan_stop_received = false, scan_release_received = false;
     double last_pitch_param = -1.0;
     int enable_requests = 0, disable_requests = 0;
     auto cup_params = node->create_service<rcl_interfaces::srv::SetParameters>(
@@ -61,6 +63,21 @@ int main(int argc, char **argv) {
         home_received = true;
         response->success = true;
       });
+    auto cup_serve = node->create_service<std_srvs::srv::Trigger>("/cup_transfer/serve_to_mouth",
+      [&](std_srvs::srv::Trigger::Request::SharedPtr, std_srvs::srv::Trigger::Response::SharedPtr response) {
+        scan_serve_received = true;
+        response->success = true;
+      });
+    auto cup_stop = node->create_service<std_srvs::srv::Trigger>("/cup_transfer/safety_stop",
+      [&](std_srvs::srv::Trigger::Request::SharedPtr, std_srvs::srv::Trigger::Response::SharedPtr response) {
+        scan_stop_received = true;
+        response->success = true;
+      });
+    auto cup_release = node->create_service<std_srvs::srv::Trigger>("/cup_transfer/safety_release",
+      [&](std_srvs::srv::Trigger::Request::SharedPtr, std_srvs::srv::Trigger::Response::SharedPtr response) {
+        scan_release_received = true;
+        response->success = true;
+      });
     auto cup_enable = node->create_service<std_srvs::srv::Trigger>("/cup_transfer/enable",
       [&](std_srvs::srv::Trigger::Request::SharedPtr, std_srvs::srv::Trigger::Response::SharedPtr response) {
         ++enable_requests;
@@ -72,16 +89,38 @@ int main(int argc, char **argv) {
         response->success = true;
       });
     QPushButton *return_button = nullptr, *enable_button = nullptr, *disable_button = nullptr;
+    QPushButton *vision_gesture_button = nullptr, *vision_face_button = nullptr, *scan_button = nullptr;
     for (auto *button : panel->findChildren<QPushButton *>()) {
       if (button->text() == QString::fromUtf8("归位")) return_button = button;
       if (button->text() == QString::fromUtf8("电机使能")) enable_button = button;
       if (button->text() == QString::fromUtf8("电机失能")) disable_button = button;
+      if (button->text() == QString::fromUtf8("开启手势控制")) vision_gesture_button = button;
+      if (button->text() == QString::fromUtf8("开启面部控制")) vision_face_button = button;
+      if (button->text() == QString::fromUtf8("开启单开关扫描")) scan_button = button;
     }
     if (!return_button || !return_button->isVisible() || return_button->isEnabled() ||
-      !enable_button || enable_button->isVisible() || !disable_button || disable_button->isVisible()) return 2;
-    auto *pitch_mode = panel->findChild<QComboBox *>();
-    const auto spins = panel->findChildren<QDoubleSpinBox *>();
-    if (!pitch_mode || !pitch_mode->isVisible() || spins.size() < 3) return 2;
+      !enable_button || enable_button->isVisible() || !disable_button || disable_button->isVisible() ||
+      !vision_gesture_button || !vision_face_button || !scan_button || !scan_button->isVisible()) return 2;
+    QComboBox *pitch_mode = nullptr;
+    for (auto *combo : panel->findChildren<QComboBox *>()) {
+      if (combo->count() >= 2 && combo->itemData(0).toString() == "auto") {
+        pitch_mode = combo;
+        break;
+      }
+    }
+    QDoubleSpinBox *pitch_spin = nullptr;
+    for (auto *sp : panel->findChildren<QDoubleSpinBox *>()) {
+      if (sp->suffix() == QString::fromUtf8("°")) {
+        pitch_spin = sp;
+        break;
+      }
+    }
+    if (!pitch_mode || !pitch_mode->isVisible() || !pitch_spin) return 2;
+    auto cam_panel = loader.createSharedInstance("rebotarm_rviz_panel/CameraPanel");
+    if (!cam_panel) return 3;
+    cam_panel->resize(360, 600);
+    cam_panel->show();
+    cam_panel.reset();
     std_msgs::msg::String status_json;
     status_json.data = R"({"grasp_pitch_mode":"auto","grasp_pitch_deg":0.0,"recommended_pitch_deg":55.0,"recommended_strategy":"斜上抓取","recommended_reason":"距底座 20 cm，25° 不可达，推荐 55° 斜上抓取","grasp_z_offset_m":0.045,"place_z_offset_m":0.053})";
     cup_json_status->publish(status_json);
@@ -98,9 +137,19 @@ int main(int argc, char **argv) {
       rclcpp::spin_some(node);
       rebotarm_msgs::msg::ArmStatus status;
       status.mode = "hardware";
-      status.state_machine = phase == 0 ? "RUNNING" : "IDLE";
+      if (phase == 0 || phase == 6) {
+        status.state_machine = "RUNNING";
+      } else if (phase == 7) {
+        status.state_machine = "SAFETY_STOPPED";
+      } else {
+        status.state_machine = "IDLE";
+      }
       status.enabled = status.control_loop_active = enable_requests > disable_requests;
       cup_status->publish(status);
+      auto press_space = [&]() {
+        QKeyEvent ev(QEvent::KeyPress, Qt::Key_Space, Qt::NoModifier, " ");
+        QApplication::sendEvent(panel.get(), &ev);
+      };
       if (phase == 0 && enable_button->isVisible()) {
         if (enable_button->isEnabled() || disable_button->isEnabled()) { app.quit(); return; }
         phase = 1;
@@ -122,18 +171,34 @@ int main(int argc, char **argv) {
       }
       if (phase == 4 && return_button->isEnabled()) {
         pitch_mode->setCurrentIndex(1);
-        spins[0]->setValue(60.0);
+        pitch_spin->setValue(60.0);
         phase = 5;
         return_button->click();
       }
-      if (home_received && last_pitch_param == 60.0) app.quit();
+      if (phase == 5 && home_received && last_pitch_param == 60.0 && return_button->isEnabled()) {
+        scan_button->click();
+        press_space();  // Idle item 0 -> serve_to_mouth
+        phase = 6;
+      }
+      if (phase == 6 && scan_serve_received && !return_button->isEnabled()) {
+        press_space();  // Running -> immediate safety_stop
+        phase = 7;
+      }
+      if (phase == 7 && scan_stop_received) {
+        if (ticks % 16 == 0) press_space();  // Locked -> safety_release (respects 400ms debounce)
+      }
+      if (scan_release_received) {
+        scan_button->click();
+        app.quit();
+      }
       if (++ticks > 300) app.quit();
     });
     timer.start(30);
     app.exec();
     panel.reset();
     rclcpp::shutdown();
-    return home_received && enable_requests == 2 && disable_requests == 1 && last_pitch_param == 60.0 ? 0 : 1;
+    return home_received && enable_requests == 2 && disable_requests == 1 && last_pitch_param == 60.0 &&
+      scan_serve_received && scan_stop_received && scan_release_received ? 0 : 1;
   }
   QPushButton *home_button = nullptr, *stop_button = nullptr, *release_button = nullptr;
   for (auto button : panel->findChildren<QPushButton *>()) {

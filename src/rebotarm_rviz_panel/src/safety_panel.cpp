@@ -2,6 +2,9 @@
 #include <cmath>
 #include <functional>
 #include <memory>
+#include <vector>
+#include <QApplication>
+#include <QCheckBox>
 #include <QComboBox>
 #include <QDoubleSpinBox>
 #include <QFormLayout>
@@ -11,6 +14,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
@@ -34,6 +38,15 @@ public:
   explicit SafetyPanel(QWidget *parent = nullptr) : Panel(parent) {
     auto *outer_layout = new QVBoxLayout(this);
     outer_layout->setContentsMargins(0, 0, 0, 0);
+    outer_layout->setSpacing(4);
+    error_box_ = new QLabel(this);
+    error_box_->setWordWrap(true);
+    error_box_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    error_box_->setStyleSheet(
+      "background:#ffebee;color:#b71c1c;border:1px solid #c62828;"
+      "border-radius:4px;padding:6px;margin:4px 6px 0 6px;font-weight:bold;");
+    error_box_->hide();
+    outer_layout->addWidget(error_box_);
     auto *scroll = new QScrollArea(this);
     scroll->setFrameShape(QFrame::NoFrame);
     scroll->setWidgetResizable(true);
@@ -253,17 +266,35 @@ public:
     move_outer->addWidget(move_target_);
     move_box_->hide();
 
-    mouth_box_ = new QGroupBox(QString::fromUtf8("送杯到嘴边（假人头部可 3D 拖拽）"), this);
+    mouth_box_ = new QGroupBox(QString::fromUtf8("送杯到嘴边（腕部 3D 识别 / 假人拖拽）"), this);
     auto *mouth_outer = new QVBoxLayout(mouth_box_);
     mouth_outer->setContentsMargins(6, 4, 6, 4);
     mouth_outer->setSpacing(4);
+    head_track_status_ = new QLabel(QString::fromUtf8("头部定位：手动/假人坐标（双相机真机支持腕部 3D 识别）"));
+    head_track_status_->setWordWrap(true);
+    head_track_status_->setStyleSheet("color:#555;font-size:11px;font-weight:bold;");
+    mouth_outer->addWidget(head_track_status_);
+    auto *head_row = new QHBoxLayout;
+    head_row->setContentsMargins(0, 0, 0, 0);
+    head_row->setSpacing(4);
+    locate_head_ = new QPushButton(QString::fromUtf8("腕部识别头部"));
+    locate_head_->setMinimumHeight(28);
+    locate_head_->setStyleSheet("background:#00695c;color:white;font-weight:bold;");
+    locate_head_->setToolTip(QString::fromUtf8("抬臂至正面观测位，使用腕部 RealSense D435i 深度相机锁定嘴部 3D 坐标并同步 RViz 假人"));
+    locate_head_->setEnabled(false);
+    auto_locate_head_ = new QCheckBox(QString::fromUtf8("送杯前自动识别"));
+    auto_locate_head_->setChecked(true);
+    auto_locate_head_->setToolTip(QString::fromUtf8("真机双相机模式下，送杯前自动用腕部 D435i 扫描锁定嘴部位置（15 秒内已锁定则直接复用）"));
+    head_row->addWidget(locate_head_, 1);
+    head_row->addWidget(auto_locate_head_);
+    mouth_outer->addLayout(head_row);
     auto *mouth_grid = new QGridLayout;
     mouth_grid->setContentsMargins(0, 0, 0, 0);
     mouth_grid->setHorizontalSpacing(4);
     mouth_grid->setVerticalSpacing(3);
-    mouth_x_spin_ = make_xy_spin(36.0, 64.0, 52.0);
-    mouth_y_spin_ = make_xy_spin(-24.0, 24.0, 0.0);
-    mouth_z_spin_ = make_xy_spin(20.0, 42.0, 30.0);
+    mouth_x_spin_ = make_xy_spin(25.0, 110.0, 52.0);
+    mouth_y_spin_ = make_xy_spin(-50.0, 50.0, 0.0);
+    mouth_z_spin_ = make_xy_spin(15.0, 78.0, 30.0);
     mouth_dist_spin_ = make_xy_spin(6.0, 18.0, 10.0);
     mouth_grid->addWidget(new QLabel(QString::fromUtf8("嘴部 X")), 0, 0);
     mouth_grid->addWidget(mouth_x_spin_, 0, 1);
@@ -319,8 +350,90 @@ public:
     voice_outer->addWidget(voice_hint);
     voice_box_->hide();
 
+    vision_box_ = new QGroupBox(QString::fromUtf8("手势与面部控制（前置相机）"), this);
+    auto *vision_outer = new QVBoxLayout(vision_box_);
+    vision_outer->setContentsMargins(6, 4, 6, 4);
+    vision_outer->setSpacing(4);
+    auto *vision_btns = new QHBoxLayout;
+    vision_btns->setContentsMargins(0, 0, 0, 0);
+    vision_btns->setSpacing(4);
+    vision_gesture_ = new QPushButton(QString::fromUtf8("开启手势控制"));
+    vision_gesture_->setMinimumHeight(30);
+    vision_gesture_->setEnabled(false);
+    vision_face_ = new QPushButton(QString::fromUtf8("开启面部控制"));
+    vision_face_->setMinimumHeight(30);
+    vision_face_->setEnabled(false);
+    vision_btns->addWidget(vision_gesture_);
+    vision_btns->addWidget(vision_face_);
+    vision_outer->addLayout(vision_btns);
+    vision_status_label_ = new QLabel(QString::fromUtf8("视觉控制：等待前置视觉节点就绪…"));
+    vision_status_label_->setWordWrap(true);
+    vision_status_label_->setStyleSheet("color:#00695c;font-weight:bold;font-size:11px;");
+    vision_outer->addWidget(vision_status_label_);
+    auto *vision_hint = new QLabel(QString::fromUtf8(
+      "手势：✋急停 ✊解锁 👍送嘴 👌缩回 ✌️托盘 ☝👇👈👉四向 3️⃣归位\n"
+      "面部：张嘴保持=送嘴 · 摇头=缩回/急停 · 点头=夹杯到托盘"));
+    vision_hint->setWordWrap(true);
+    vision_hint->setStyleSheet("color:#555;font-size:10px;");
+    vision_outer->addWidget(vision_hint);
+    vision_box_->hide();
+
+    scan_box_ = new QGroupBox(QString::fromUtf8("单开关扫描模式（空格触发）"), this);
+    auto *scan_outer = new QVBoxLayout(scan_box_);
+    scan_outer->setContentsMargins(6, 4, 6, 4);
+    scan_outer->setSpacing(4);
+    auto *scan_ctrl = new QHBoxLayout;
+    scan_ctrl->setContentsMargins(0, 0, 0, 0);
+    scan_ctrl->setSpacing(4);
+    scan_toggle_ = new QPushButton(QString::fromUtf8("开启单开关扫描"));
+    scan_toggle_->setMinimumHeight(30);
+    scan_toggle_->setStyleSheet("background:#e65100;color:white;font-weight:bold;");
+    scan_slower_ = new QPushButton(QString::fromUtf8("慢"));
+    scan_slower_->setFixedSize(34, 30);
+    scan_slower_->setToolTip(QString::fromUtf8("放慢扫描速度 (+0.3 秒)"));
+    scan_interval_label_ = new QLabel(QString::fromUtf8("1.2 s"));
+    scan_interval_label_->setAlignment(Qt::AlignCenter);
+    scan_interval_label_->setMinimumWidth(42);
+    scan_interval_label_->setStyleSheet("font-weight:bold;color:#333;");
+    scan_faster_ = new QPushButton(QString::fromUtf8("快"));
+    scan_faster_->setFixedSize(34, 30);
+    scan_faster_->setToolTip(QString::fromUtf8("加快扫描速度 (-0.3 秒)"));
+    scan_ctrl->addWidget(scan_toggle_, 1);
+    scan_ctrl->addWidget(scan_slower_);
+    scan_ctrl->addWidget(scan_interval_label_);
+    scan_ctrl->addWidget(scan_faster_);
+    scan_outer->addLayout(scan_ctrl);
+
+    scan_banner_ = new QLabel(QString::fromUtf8(
+      "开启后自动轮流高亮选项，按「空格键」触发当前高亮项（运动中按空格立即急停）"));
+    scan_banner_->setWordWrap(true);
+    scan_banner_->setAlignment(Qt::AlignCenter);
+    scan_banner_->setStyleSheet(
+      "background:#fff3e0;color:#bf360c;border:1px solid #ffb74d;"
+      "border-radius:4px;padding:4px;font-weight:bold;font-size:11px;");
+    scan_outer->addWidget(scan_banner_);
+
+    scan_items_widget_ = new QWidget(scan_box_);
+    auto *scan_grid = new QGridLayout(scan_items_widget_);
+    scan_grid->setContentsMargins(0, 0, 0, 0);
+    scan_grid->setHorizontalSpacing(4);
+    scan_grid->setVerticalSpacing(4);
+    for (int i = 0; i < 8; ++i) {
+      auto *tile = new QLabel(scan_items_widget_);
+      tile->setAlignment(Qt::AlignCenter);
+      tile->setMinimumHeight(28);
+      tile->setWordWrap(true);
+      scan_grid->addWidget(tile, i / 2, i % 2);
+      scan_tiles_.push_back(tile);
+    }
+    scan_items_widget_->hide();
+    scan_outer->addWidget(scan_items_widget_);
+    scan_box_->hide();
+
     layout->addWidget(mode_controls_);
     layout->addWidget(voice_box_);
+    layout->addWidget(vision_box_);
+    layout->addWidget(scan_box_);
     layout->addWidget(mouth_box_);
     layout->addWidget(move_box_);
     layout->addWidget(scene_box_);
@@ -331,18 +444,10 @@ public:
     layout->addWidget(home_);
     layout->addWidget(release_);
     layout->addWidget(power_controls_);
-    error_box_ = new QLabel(this);
-    error_box_->setWordWrap(true);
-    error_box_->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    error_box_->setStyleSheet(
-      "background:#ffebee;color:#b71c1c;border:1px solid #c62828;"
-      "border-radius:4px;padding:6px;font-weight:bold;");
-    error_box_->hide();
     state_ = new QLabel(QString::fromUtf8("等待控制器状态"));
     state_->setWordWrap(true);
     result_ = new QLabel;
     result_->setWordWrap(true);
-    layout->addWidget(error_box_);
     layout->addWidget(state_);
     layout->addWidget(result_);
     hint_ = new QLabel(QString::fromUtf8("回零前确保路径无人、无障碍物。\n软件停止不能替代硬件急停。\n复位结束后，确认安全再解除锁止。\n解除后允许新指令；故障或失能须检查并重启。"));
@@ -437,6 +542,12 @@ public:
     connect(mouth_dist_spin_, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double) {
       apply_mouth_params();
     });
+    connect(locate_head_, &QPushButton::clicked, this, [this]() {
+      send(locate_head_client_);
+    });
+    connect(auto_locate_head_, &QCheckBox::toggled, this, [this](bool checked) {
+      apply_auto_locate_head(checked);
+    });
     connect(serve_mouth_, &QPushButton::clicked, this, [this]() {
       if (stop_only_ && set_params_client_ && set_params_client_->service_is_ready()) {
         apply_mouth_params([this]() { send(serve_mouth_client_); });
@@ -452,6 +563,29 @@ public:
     });
     connect(voice_cont_, &QPushButton::clicked, this, [this]() {
       if (!pending_) send(voice_cont_client_);
+    });
+    connect(vision_gesture_, &QPushButton::clicked, this, [this]() {
+      if (!pending_) send(vision_gesture_client_);
+    });
+    connect(vision_face_, &QPushButton::clicked, this, [this]() {
+      if (!pending_) send(vision_face_client_);
+    });
+    connect(scan_toggle_, &QPushButton::clicked, this, [this]() {
+      set_scan_enabled(!scan_enabled_);
+    });
+    connect(scan_slower_, &QPushButton::clicked, this, [this]() {
+      scan_interval_ms_ = std::min(3000, scan_interval_ms_ + 300);
+      scan_interval_label_->setText(QString::fromUtf8("%1 s").arg(scan_interval_ms_ / 1000.0, 0, 'f', 1));
+      if (scan_timer_->isActive()) scan_timer_->setInterval(scan_interval_ms_);
+    });
+    connect(scan_faster_, &QPushButton::clicked, this, [this]() {
+      scan_interval_ms_ = std::max(600, scan_interval_ms_ - 300);
+      scan_interval_label_->setText(QString::fromUtf8("%1 s").arg(scan_interval_ms_ / 1000.0, 0, 'f', 1));
+      if (scan_timer_->isActive()) scan_timer_->setInterval(scan_interval_ms_);
+    });
+    scan_timer_ = new QTimer(this);
+    connect(scan_timer_, &QTimer::timeout, this, [this]() {
+      advance_scan();
     });
     connect(enable_, &QPushButton::clicked, this, [this]() {
       if (!pending_) send(enable_client_);
@@ -520,6 +654,8 @@ public:
       mouth_y_spin_->setEnabled(editable && !holding_at_mouth_);
       mouth_z_spin_->setEnabled(editable && !holding_at_mouth_);
       mouth_dist_spin_->setEnabled(editable && !holding_at_mouth_);
+      locate_head_->setEnabled(can_table_task && locate_head_client_ && locate_head_client_->service_is_ready());
+      auto_locate_head_->setEnabled(editable && !holding_at_mouth_);
       serve_mouth_->setEnabled(can_table_task && serve_mouth_client_ && serve_mouth_client_->service_is_ready());
       retract_mouth_->setEnabled(can_move && retract_mouth_client_ && retract_mouth_client_->service_is_ready());
       retract_mouth_->setStyleSheet(holding_at_mouth_
@@ -532,6 +668,19 @@ public:
       voice_cont_->setText(voice_continuous_ ? QString::fromUtf8("停止持续监听") : QString::fromUtf8("持续免手监听"));
       voice_cont_->setStyleSheet(voice_continuous_
         ? "background:#2e7d32;color:white;font-weight:bold;" : "");
+      const bool vg_ready = vision_gesture_client_ && vision_gesture_client_->service_is_ready();
+      const bool vf_ready = vision_face_client_ && vision_face_client_->service_is_ready();
+      if (stop_only_) vision_box_->setVisible(vg_ready || vf_ready);
+      vision_gesture_->setEnabled(!pending_ && vg_ready);
+      vision_face_->setEnabled(!pending_ && vf_ready);
+      vision_gesture_->setText(vision_gesture_on_ ? QString::fromUtf8("关闭手势控制") : QString::fromUtf8("开启手势控制"));
+      vision_gesture_->setStyleSheet(vision_gesture_on_
+        ? "background:#2e7d32;color:white;font-weight:bold;"
+        : "background:#00695c;color:white;font-weight:bold;");
+      vision_face_->setText(vision_face_on_ ? QString::fromUtf8("关闭面部控制") : QString::fromUtf8("开启面部控制"));
+      vision_face_->setStyleSheet(vision_face_on_
+        ? "background:#2e7d32;color:white;font-weight:bold;"
+        : "background:#1565c0;color:white;font-weight:bold;");
       run_->setEnabled(can_table_task && run_client_ && run_client_->service_is_ready());
       return_->setEnabled(can_move && return_client_ && return_client_->service_is_ready());
       enable_->setEnabled(idle && hardware_ && !enabled_ && enable_client_ && enable_client_->service_is_ready());
@@ -548,6 +697,9 @@ public:
       connect_hw_->setEnabled(!pending_ && selected_hw_ready);
       switch_sim_->setEnabled(!pending_ && hardware_ && sim_ready);
       release_->setEnabled(fresh && releasable_ && !pending_ && release_client_ && release_client_->service_is_ready());
+      if (stop_only_) {
+        update_scan_ui(fresh);
+      }
       if (std::chrono::steady_clock::now() - last_state_ > std::chrono::seconds(2)) {
         state_->setText(QString::fromUtf8("控制器状态不可用或已过期"));
       }
@@ -561,6 +713,8 @@ public:
     timer_->start(30);
   }
   ~SafetyPanel() override {
+    if (scan_enabled_ && qApp) qApp->removeEventFilter(this);
+    if (scan_timer_) scan_timer_->stop();
     // QWidget teardown can emit editingFinished after ROS members are destroyed.
     QObject::disconnect(namespace_, nullptr, this, nullptr);
     QObject::disconnect(pitch_mode_, nullptr, this, nullptr);
@@ -598,6 +752,9 @@ public:
       namespace_label_->hide();
       namespace_->hide();
       home_->hide();
+      voice_box_->hide();
+      vision_box_->hide();
+      scan_box_->show();
       grasp_box_->show();
       mouth_box_->show();
       move_box_->show();
@@ -613,11 +770,238 @@ public:
       bind();
     }
   }
+  bool eventFilter(QObject *obj, QEvent *event) override {
+    if (scan_enabled_ && stop_only_ && event->type() == QEvent::KeyPress) {
+      auto *ke = static_cast<QKeyEvent *>(event);
+      if (ke->key() == Qt::Key_Space && ke->modifiers() == Qt::NoModifier) {
+        if (QApplication::activeModalWidget() != nullptr) {
+          return Panel::eventFilter(obj, event);
+        }
+        if (auto *focus = QApplication::focusWidget()) {
+          if (qobject_cast<QLineEdit *>(focus) != nullptr) {
+            return Panel::eventFilter(obj, event);
+          }
+        }
+        if (!ke->isAutoRepeat()) {
+          trigger_scan_action();
+        }
+        return true;
+      }
+    }
+    return Panel::eventFilter(obj, event);
+  }
+
 private:
   using Trigger = std_srvs::srv::Trigger;
   using Client = rclcpp::Client<Trigger>;
   using SetParameters = rcl_interfaces::srv::SetParameters;
   using ParamClient = rclcpp::Client<SetParameters>;
+
+  enum class ScanContext { Offline, Moving, Locked, HoldingAtMouth, Idle };
+
+  struct ScanItem {
+    QString label;
+    std::function<void()> invoke;
+  };
+
+  void set_scan_enabled(bool enabled) {
+    if (scan_enabled_ == enabled) return;
+    scan_enabled_ = enabled;
+    scan_index_ = 0;
+    scan_last_context_ = ScanContext::Offline;
+    if (scan_enabled_) {
+      if (qApp) qApp->installEventFilter(this);
+      scan_timer_->start(scan_interval_ms_);
+      scan_toggle_->setText(QString::fromUtf8("关闭单开关扫描"));
+      scan_toggle_->setStyleSheet("background:#2e7d32;color:white;font-weight:bold;");
+      result_->setText(QString::fromUtf8("单开关扫描已开启：按空格键触发当前高亮项（运动中按空格立即急停）"));
+    } else {
+      if (qApp) qApp->removeEventFilter(this);
+      scan_timer_->stop();
+      scan_items_widget_->hide();
+      scan_toggle_->setText(QString::fromUtf8("开启单开关扫描"));
+      scan_toggle_->setStyleSheet("background:#e65100;color:white;font-weight:bold;");
+      scan_banner_->setText(QString::fromUtf8(
+        "开启后自动轮流高亮选项，按「空格键」触发当前高亮项（运动中按空格立即急停）"));
+      scan_banner_->setStyleSheet(
+        "background:#fff3e0;color:#bf360c;border:1px solid #ffb74d;"
+        "border-radius:4px;padding:4px;font-weight:bold;font-size:11px;");
+      result_->setText(QString::fromUtf8("已关闭单开关扫描模式"));
+    }
+    const bool fresh = std::chrono::steady_clock::now() - last_state_ <= std::chrono::seconds(2);
+    update_scan_ui(fresh);
+  }
+
+  ScanContext current_scan_context(bool fresh) const {
+    if (!fresh) return ScanContext::Offline;
+    if (releasable_) return ScanContext::Locked;
+    if (!idle_ || pending_) return ScanContext::Moving;
+    if (hardware_ && (!enabled_ || !control_active_)) return ScanContext::Offline;
+    if (holding_at_mouth_) return ScanContext::HoldingAtMouth;
+    return ScanContext::Idle;
+  }
+
+  std::vector<ScanItem> build_scan_items(ScanContext ctx) {
+    std::vector<ScanItem> items;
+    if (ctx == ScanContext::HoldingAtMouth) {
+      items.push_back({QString::fromUtf8("安全缩回并放回"), [this]() { send(retract_mouth_client_); }});
+      items.push_back({QString::fromUtf8("放回并归位"), [this]() { send(return_client_); }});
+      items.push_back({QString::fromUtf8("软件急停"), [this]() { send(stop_client_); }});
+    } else if (ctx == ScanContext::Idle) {
+      items.push_back({QString::fromUtf8("送杯到嘴边"), [this]() {
+        if (stop_only_ && set_params_client_ && set_params_client_->service_is_ready()) {
+          apply_mouth_params([this]() { send(serve_mouth_client_); });
+        } else {
+          send(serve_mouth_client_);
+        }
+      }});
+      items.push_back({QString::fromUtf8("夹杯到托盘"), [this]() { start_transfer(); }});
+      items.push_back({QString::fromUtf8("移至绿点目标"), [this]() { start_move(move_target_client_); }});
+      items.push_back({QString::fromUtf8("机械臂归位"), [this]() { send(return_client_); }});
+      items.push_back({QString::fromUtf8("↑ 向前移杯"), [this]() { start_move(move_fwd_client_); }});
+      items.push_back({QString::fromUtf8("↓ 向后移杯"), [this]() { start_move(move_bwd_client_); }});
+      items.push_back({QString::fromUtf8("← 向左移杯"), [this]() { start_move(move_left_client_); }});
+      items.push_back({QString::fromUtf8("→ 向右移杯"), [this]() { start_move(move_right_client_); }});
+    }
+    return items;
+  }
+
+  void advance_scan() {
+    if (!scan_enabled_) return;
+    const bool fresh = std::chrono::steady_clock::now() - last_state_ <= std::chrono::seconds(2);
+    const auto ctx = current_scan_context(fresh);
+    const auto items = build_scan_items(ctx);
+    if (!items.empty()) {
+      scan_index_ = (scan_index_ + 1) % static_cast<int>(items.size());
+    }
+    update_scan_ui(fresh);
+  }
+
+  void trigger_scan_action() {
+    if (!scan_enabled_) return;
+    const auto now = std::chrono::steady_clock::now();
+    const bool fresh = now - last_state_ <= std::chrono::seconds(2);
+    const auto ctx = current_scan_context(fresh);
+
+    // Emergency stop while moving has zero debounce.
+    if (ctx == ScanContext::Moving) {
+      if (stop_client_ && stop_client_->service_is_ready()) {
+        scan_flash_until_ = now + std::chrono::milliseconds(500);
+        scan_flash_text_ = QString::fromUtf8("已触发急停（空格）");
+        send(stop_client_);
+        update_scan_ui(fresh);
+      }
+      return;
+    }
+
+    if (now - scan_last_trigger_ < std::chrono::milliseconds(400)) return;
+    scan_last_trigger_ = now;
+
+    if (ctx == ScanContext::Locked) {
+      if (!pending_ && release_client_ && release_client_->service_is_ready()) {
+        scan_flash_until_ = now + std::chrono::milliseconds(500);
+        scan_flash_text_ = QString::fromUtf8("已触发解除锁止（空格）");
+        send(release_client_);
+        update_scan_ui(fresh);
+      }
+      return;
+    }
+
+    const auto items = build_scan_items(ctx);
+    if (items.empty()) return;
+    const int idx = std::max(0, std::min(scan_index_, static_cast<int>(items.size()) - 1));
+    scan_flash_until_ = now + std::chrono::milliseconds(500);
+    scan_flash_text_ = QString::fromUtf8("✓ 已触发：%1").arg(items[idx].label);
+    items[idx].invoke();
+    // Restart scan timer so the user gets a clean full interval before the next step.
+    scan_timer_->start(scan_interval_ms_);
+    update_scan_ui(fresh);
+  }
+
+  void update_scan_ui(bool fresh) {
+    if (!scan_enabled_) return;
+    const auto now = std::chrono::steady_clock::now();
+    const auto ctx = current_scan_context(fresh);
+    if (ctx != scan_last_context_) {
+      scan_last_context_ = ctx;
+      scan_index_ = 0;
+      scan_timer_->start(scan_interval_ms_);
+    }
+    const bool flashing = now < scan_flash_until_;
+
+    if (ctx == ScanContext::Moving) {
+      scan_items_widget_->hide();
+      scan_banner_->setText(flashing
+        ? scan_flash_text_
+        : QString::fromUtf8("⚠ 机械臂运动中 · 按【空格键】立即急停"));
+      scan_banner_->setStyleSheet(
+        "background:#c62828;color:white;border:2px solid #8e0000;"
+        "border-radius:4px;padding:8px;font-weight:bold;font-size:12px;");
+      return;
+    }
+    if (ctx == ScanContext::Locked) {
+      scan_items_widget_->hide();
+      scan_banner_->setText(flashing
+        ? scan_flash_text_
+        : QString::fromUtf8("🔒 已急停锁止 · 按【空格键】解除软件锁止"));
+      scan_banner_->setStyleSheet(
+        "background:#e65100;color:white;border:2px solid #bf360c;"
+        "border-radius:4px;padding:8px;font-weight:bold;font-size:12px;");
+      return;
+    }
+    if (ctx == ScanContext::Offline) {
+      scan_items_widget_->hide();
+      scan_banner_->setText(QString::fromUtf8("等待机械臂空闲就绪（真机模式请确认电机已使能）"));
+      scan_banner_->setStyleSheet(
+        "background:#eceff1;color:#455a64;border:1px solid #b0bec5;"
+        "border-radius:4px;padding:6px;font-weight:bold;font-size:11px;");
+      return;
+    }
+
+    const auto items = build_scan_items(ctx);
+    if (items.empty()) {
+      scan_items_widget_->hide();
+      return;
+    }
+    if (scan_index_ >= static_cast<int>(items.size())) scan_index_ = 0;
+    const QString cur_label = items[scan_index_].label;
+    if (flashing) {
+      scan_banner_->setText(scan_flash_text_);
+      scan_banner_->setStyleSheet(
+        "background:#2e7d32;color:white;border:2px solid #1b5e20;"
+        "border-radius:4px;padding:5px;font-weight:bold;font-size:11px;");
+    } else if (ctx == ScanContext::HoldingAtMouth) {
+      scan_banner_->setText(QString::fromUtf8("🥤 嘴边持杯中 · 当前：%1（按空格执行）").arg(cur_label));
+      scan_banner_->setStyleSheet(
+        "background:#e3f2fd;color:#0d47a1;border:1px solid #64b5f6;"
+        "border-radius:4px;padding:5px;font-weight:bold;font-size:11px;");
+    } else {
+      scan_banner_->setText(QString::fromUtf8("▶ 按【空格键】执行：%1").arg(cur_label));
+      scan_banner_->setStyleSheet(
+        "background:#fff8e1;color:#e65100;border:1px solid #ffb300;"
+        "border-radius:4px;padding:5px;font-weight:bold;font-size:11px;");
+    }
+
+    scan_items_widget_->show();
+    for (int i = 0; i < static_cast<int>(scan_tiles_.size()); ++i) {
+      auto *tile = scan_tiles_[i];
+      if (i < static_cast<int>(items.size())) {
+        const bool active = (i == scan_index_);
+        tile->setText(active ? QString::fromUtf8("▶ %1").arg(items[i].label) : items[i].label);
+        if (active) {
+          tile->setStyleSheet(flashing
+            ? "background:#2e7d32;color:white;border:2px solid #1b5e20;border-radius:4px;font-weight:bold;padding:3px;"
+            : "background:#ef6c00;color:white;border:2px solid #bf360c;border-radius:4px;font-weight:bold;padding:3px;");
+        } else {
+          tile->setStyleSheet(
+            "background:#f3f4f6;color:#374151;border:1px solid #d1d5db;border-radius:4px;padding:3px;");
+        }
+        tile->show();
+      } else {
+        tile->hide();
+      }
+    }
+  }
 
   void update_strategy_hint() {
     const bool is_auto = pitch_mode_->currentIndex() == 0;
@@ -779,6 +1163,17 @@ private:
       });
   }
 
+  void apply_auto_locate_head(bool enabled) {
+    if (!stop_only_ || !set_params_client_ || !set_params_client_->service_is_ready()) return;
+    auto req = make_param_request();
+    rcl_interfaces::msg::Parameter p;
+    p.name = "auto_locate_head_before_serve";
+    p.value.type = rcl_interfaces::msg::ParameterType::PARAMETER_BOOL;
+    p.value.bool_value = enabled;
+    req->parameters.push_back(p);
+    set_params_client_->async_send_request(req);
+  }
+
   void start_move(Client::SharedPtr client) {
     if (!client) return;
     if (stop_only_ && set_params_client_ && set_params_client_->service_is_ready()) {
@@ -820,6 +1215,44 @@ private:
       voice_status_label_->setStyleSheet("color:#4a148c;font-weight:bold;font-size:11px;");
     }
     voice_status_label_->setText(line);
+  }
+
+  void handle_vision_json(const std::string &payload) {
+    const auto doc = QJsonDocument::fromJson(QByteArray::fromStdString(payload));
+    if (!doc.isObject()) return;
+    const auto obj = doc.object();
+    vision_gesture_on_ = obj.value("gesture_enabled").toBool();
+    vision_face_on_ = obj.value("face_enabled").toBool();
+    const QString cur_g_zh = obj.value("current_gesture_zh").toString();
+    const double g_prog = obj.value("gesture_progress").toDouble();
+    const QString face_hint = obj.value("face_hint").toString();
+    const QString last_act = obj.value("last_action").toString();
+    const QString res = obj.value("last_result").toString();
+    const QString err = obj.value("error").toString();
+
+    QString line;
+    if (!err.isEmpty()) {
+      line = err;
+      vision_status_label_->setStyleSheet("color:#c62828;font-weight:bold;font-size:11px;");
+    } else if (vision_gesture_on_ || vision_face_on_) {
+      QString live;
+      if (vision_gesture_on_ && !cur_g_zh.isEmpty()) {
+        live = QString::fromUtf8("手势：%1 (%2%)").arg(cur_g_zh).arg(static_cast<int>(std::round(g_prog * 100.0)));
+      } else if (vision_face_on_ && !face_hint.isEmpty()) {
+        live = QString::fromUtf8("面部：%1").arg(face_hint);
+      } else {
+        live = QString::fromUtf8("前置相机识别中");
+      }
+      line = live;
+      if (!last_act.isEmpty() || !res.isEmpty()) {
+        line += QString::fromUtf8("\n%1").arg(res.isEmpty() ? last_act : res);
+      }
+      vision_status_label_->setStyleSheet("color:#2e7d32;font-weight:bold;font-size:11px;");
+    } else {
+      line = res.isEmpty() ? QString::fromUtf8("视觉控制待机中") : res;
+      vision_status_label_->setStyleSheet("color:#00695c;font-weight:bold;font-size:11px;");
+    }
+    vision_status_label_->setText(line);
   }
 
   void handle_status_json(const std::string &payload) {
@@ -893,6 +1326,41 @@ private:
       if (std::abs(mouth_dist_spin_->value() - dist_cm) > 0.05) {
         const QSignalBlocker blocker(mouth_dist_spin_);
         mouth_dist_spin_->setValue(dist_cm);
+      }
+    }
+    if (obj.contains("auto_locate_head_before_serve")) {
+      const bool auto_head = obj.value("auto_locate_head_before_serve").toBool(true);
+      if (auto_locate_head_->isChecked() != auto_head) {
+        const QSignalBlocker blocker(auto_locate_head_);
+        auto_locate_head_->setChecked(auto_head);
+      }
+    }
+    if (obj.contains("wrist_depth_available") || obj.contains("head_lock_source")) {
+      const bool has_depth = obj.value("wrist_depth_available").toBool(false);
+      const bool mouth_seen = obj.value("wrist_mouth_detected").toBool(false);
+      const QString lock_src = obj.value("head_lock_source").toString("manual");
+      if (lock_src == "wrist_rgbd" && obj.value("mouth_xyz_m").isArray()) {
+        const auto m_arr = obj.value("mouth_xyz_m").toArray();
+        const double age_s = obj.value("head_locked_age_sec").toDouble(0.0);
+        head_track_status_->setStyleSheet("color:#2e7d32;font-size:11px;font-weight:bold;");
+        head_track_status_->setText(QString::fromUtf8("腕部已锁定嘴部 (%1, %2, %3) cm（%4s 前）")
+          .arg(m_arr.at(0).toDouble() * 100.0, 0, 'f', 1)
+          .arg(m_arr.at(1).toDouble() * 100.0, 0, 'f', 1)
+          .arg(m_arr.at(2).toDouble() * 100.0, 0, 'f', 1)
+          .arg(age_s, 0, 'f', 0));
+      } else if (has_depth && mouth_seen && obj.value("wrist_mouth_base_xyz_m").isArray()) {
+        const auto live_arr = obj.value("wrist_mouth_base_xyz_m").toArray();
+        head_track_status_->setStyleSheet("color:#1565c0;font-size:11px;font-weight:bold;");
+        head_track_status_->setText(QString::fromUtf8("腕部实时检测到嘴部 (%1, %2, %3) cm")
+          .arg(live_arr.at(0).toDouble() * 100.0, 0, 'f', 1)
+          .arg(live_arr.at(1).toDouble() * 100.0, 0, 'f', 1)
+          .arg(live_arr.at(2).toDouble() * 100.0, 0, 'f', 1));
+      } else if (has_depth) {
+        head_track_status_->setStyleSheet("color:#00695c;font-size:11px;font-weight:bold;");
+        head_track_status_->setText(QString::fromUtf8("腕部 D435i 深度就绪 · 点击「腕部识别头部」扫描"));
+      } else {
+        head_track_status_->setStyleSheet("color:#555;font-size:11px;font-weight:bold;");
+        head_track_status_->setText(QString::fromUtf8("头部定位：手动/假人坐标（双相机真机支持腕部 3D 识别）"));
       }
     }
     const QString error_reason = obj.value("error_reason").toString().trimmed();
@@ -975,14 +1443,20 @@ private:
       auto move_left_client = stop_only_ ? node_->create_client<Trigger>(prefix + "/move_left") : nullptr;
       auto move_right_client = stop_only_ ? node_->create_client<Trigger>(prefix + "/move_right") : nullptr;
       auto move_target_client = stop_only_ ? node_->create_client<Trigger>(prefix + "/move_to_target") : nullptr;
+      auto locate_head_client = stop_only_ ? node_->create_client<Trigger>(prefix + "/locate_head") : nullptr;
       auto serve_mouth_client = stop_only_ ? node_->create_client<Trigger>(prefix + "/serve_to_mouth") : nullptr;
       auto retract_mouth_client = stop_only_ ? node_->create_client<Trigger>(prefix + "/retract_from_mouth") : nullptr;
       auto voice_listen_client = stop_only_ ? node_->create_client<Trigger>(prefix + "/voice/listen") : nullptr;
       auto voice_cont_client = stop_only_ ? node_->create_client<Trigger>(prefix + "/voice/toggle_continuous") : nullptr;
+      auto vision_gesture_client = stop_only_ ? node_->create_client<Trigger>(prefix + "/vision/toggle_gesture") : nullptr;
+      auto vision_face_client = stop_only_ ? node_->create_client<Trigger>(prefix + "/vision/toggle_face") : nullptr;
       auto set_params_client = stop_only_ ? node_->create_client<SetParameters>(prefix + "/physics/set_parameters") : nullptr;
       auto voice_sub = stop_only_ ? node_->create_subscription<std_msgs::msg::String>(
         prefix + "/voice/state", rclcpp::QoS(1).reliable().transient_local(),
         [this](std_msgs::msg::String::ConstSharedPtr msg) { handle_voice_json(msg->data); }) : nullptr;
+      auto vision_sub = stop_only_ ? node_->create_subscription<std_msgs::msg::String>(
+        prefix + "/vision/state", rclcpp::QoS(1).reliable().transient_local(),
+        [this](std_msgs::msg::String::ConstSharedPtr msg) { handle_vision_json(msg->data); }) : nullptr;
       auto status_sub = stop_only_ ? node_->create_subscription<std_msgs::msg::String>(
         prefix + "/status", rclcpp::QoS(1).reliable().transient_local(),
         [this](std_msgs::msg::String::ConstSharedPtr msg) { handle_status_json(msg->data); }) : nullptr;
@@ -1022,12 +1496,16 @@ private:
       move_left_client_ = move_left_client;
       move_right_client_ = move_right_client;
       move_target_client_ = move_target_client;
+      locate_head_client_ = locate_head_client;
       serve_mouth_client_ = serve_mouth_client;
       retract_mouth_client_ = retract_mouth_client;
       voice_listen_client_ = voice_listen_client;
       voice_cont_client_ = voice_cont_client;
+      vision_gesture_client_ = vision_gesture_client;
+      vision_face_client_ = vision_face_client;
       set_params_client_ = set_params_client;
       voice_sub_ = voice_sub;
+      vision_sub_ = vision_sub;
       status_sub_ = status_sub;
       subscription_ = subscription;
       bound_namespace_ = ns;
@@ -1042,6 +1520,8 @@ private:
       holding_at_mouth_ = false;
       voice_model_ready_ = false;
       voice_continuous_ = false;
+      vision_gesture_on_ = false;
+      vision_face_on_ = false;
       params_synced_ = false;
       has_recommended_ = false;
       local_error_ = false;
@@ -1095,26 +1575,31 @@ private:
   QLineEdit *namespace_;
   QPushButton *stop_, *home_, *release_, *run_, *return_, *enable_, *disable_, *connect_hw_, *switch_sim_, *reset_scene_, *random_scene_;
   QPushButton *move_fwd_, *move_bwd_, *move_left_, *move_right_, *move_target_;
-  QPushButton *serve_mouth_, *retract_mouth_, *voice_listen_, *voice_cont_;
-  QWidget *power_controls_;
-  QGroupBox *grasp_box_, *mode_controls_, *scene_box_, *move_box_, *mouth_box_, *voice_box_;
+  QPushButton *serve_mouth_, *retract_mouth_, *locate_head_, *voice_listen_, *voice_cont_, *vision_gesture_, *vision_face_;
+  QCheckBox *auto_locate_head_;
+  QPushButton *scan_toggle_, *scan_slower_, *scan_faster_;
+  QWidget *power_controls_, *scan_items_widget_;
+  QGroupBox *grasp_box_, *mode_controls_, *scene_box_, *move_box_, *mouth_box_, *voice_box_, *vision_box_, *scan_box_;
   QComboBox *pitch_mode_, *hw_camera_mode_;
   QDoubleSpinBox *pitch_spin_, *grasp_radial_spin_, *grasp_z_spin_, *place_z_spin_, *speed_spin_;
   QDoubleSpinBox *cup_x_spin_, *cup_y_spin_, *tray_x_spin_, *tray_y_spin_;
   QDoubleSpinBox *move_step_spin_, *target_x_spin_, *target_y_spin_;
   QDoubleSpinBox *mouth_x_spin_, *mouth_y_spin_, *mouth_z_spin_, *mouth_dist_spin_;
-  QLabel *recommended_label_, *strategy_hint_, *error_box_, *voice_status_label_;
+  QLabel *recommended_label_, *strategy_hint_, *error_box_, *voice_status_label_, *vision_status_label_, *head_track_status_;
+  QLabel *scan_interval_label_, *scan_banner_;
+  std::vector<QLabel *> scan_tiles_;
   QLabel *title_, *namespace_label_, *hint_, *state_, *result_;
-  QTimer *timer_;
+  QTimer *timer_, *scan_timer_;
   rclcpp::Node::SharedPtr node_;
   rclcpp::executors::SingleThreadedExecutor executor_;
   Client::SharedPtr stop_client_, home_client_, release_client_, run_client_, return_client_, pending_client_;
   Client::SharedPtr enable_client_, disable_client_, connect_hw_dual_client_, connect_hw_overhead_client_, switch_sim_client_, random_scene_client_;
   Client::SharedPtr move_fwd_client_, move_bwd_client_, move_left_client_, move_right_client_, move_target_client_;
-  Client::SharedPtr serve_mouth_client_, retract_mouth_client_, voice_listen_client_, voice_cont_client_;
+  Client::SharedPtr serve_mouth_client_, retract_mouth_client_, locate_head_client_, voice_listen_client_, voice_cont_client_;
+  Client::SharedPtr vision_gesture_client_, vision_face_client_;
   ParamClient::SharedPtr set_params_client_;
   rclcpp::Subscription<rebotarm_msgs::msg::ArmStatus>::SharedPtr subscription_;
-  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr status_sub_, voice_sub_;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr status_sub_, voice_sub_, vision_sub_;
   bool pending_ = false;
   bool releasable_ = false;
   bool idle_ = false;
@@ -1123,6 +1608,14 @@ private:
   bool holding_at_mouth_ = false;
   bool voice_model_ready_ = false;
   bool voice_continuous_ = false;
+  bool vision_gesture_on_ = false;
+  bool vision_face_on_ = false;
+  bool scan_enabled_ = false;
+  int scan_interval_ms_ = 1200;
+  int scan_index_ = 0;
+  ScanContext scan_last_context_ = ScanContext::Offline;
+  QString scan_flash_text_;
+  std::chrono::steady_clock::time_point scan_last_trigger_{}, scan_flash_until_{};
   bool enabled_ = false;
   bool control_active_ = false;
   bool stop_only_ = false;

@@ -6,7 +6,8 @@ Panels:
     Name: Sim and robot stop
     Stop Only: "true"
   - Class: rebotarm_rviz_panel/CameraPanel
-    Name: 相机画面 (顶视 + 腕部)
+    Name: 相机画面 (交互 + 顶视 + 腕部)
+    User Topic: /cup_transfer/vision/annotated_image
     Overhead Topic: /tabletop/annotated_image
     Wrist Topic: /wrist/annotated_image
 Visualization Manager:

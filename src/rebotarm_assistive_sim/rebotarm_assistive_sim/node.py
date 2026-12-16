@@ -126,6 +126,7 @@ class CupTransferNode(Node):
             self.create_service(Trigger, "move_right",
                                 lambda _, res: self._move_relative(res, 0.0, 1.0, "向右移动"))
             self.create_service(Trigger, "move_to_target", self._move_to_target)
+            self.create_service(Trigger, "locate_head", self._locate_head)
             self.create_service(Trigger, "serve_to_mouth", self._serve_to_mouth)
             self.create_service(Trigger, "retract_from_mouth", self._retract_from_mouth)
         if self.runner and self.runner.execute:
@@ -207,17 +208,20 @@ class CupTransferNode(Node):
         finally:
             self._syncing_scene_params = False
 
-    def _set_mouth_position(self, mouth_xyz, *, sync_markers=True, sync_params=False):
+    def _set_mouth_position(self, mouth_xyz, *, sync_markers=True, sync_params=False, from_vision=False):
         mx = round(float(mouth_xyz[0]), 4)
         my = round(float(mouth_xyz[1]), 4)
         mz = round(float(mouth_xyz[2]), 4)
-        if not 0.36 <= mx <= 0.64:
-            raise ValueError("嘴部 X 坐标须在 36.0~64.0 cm 之间")
-        if not -0.24 <= my <= 0.24:
-            raise ValueError("嘴部 Y 坐标须在 -24.0~24.0 cm 之间")
-        if not 0.20 <= mz <= 0.42:
-            raise ValueError("嘴部高度 Z 须在 20.0~42.0 cm 之间")
+        if not 0.25 <= mx <= 1.10:
+            raise ValueError("嘴部 X 坐标须在 25.0~110.0 cm 之间")
+        if not -0.50 <= my <= 0.50:
+            raise ValueError("嘴部 Y 坐标须在 -50.0~50.0 cm 之间")
+        if not 0.15 <= mz <= 0.78:
+            raise ValueError("嘴部高度 Z 须在 15.0~78.0 cm 之间")
+        changed = any(abs(a - b) > 5e-4 for a, b in zip((mx, my, mz), self.mouth_xyz))
         self.mouth_xyz = (mx, my, mz)
+        if not from_vision and changed and self.runner is not None and hasattr(self.runner, "clear_head_lock"):
+            self.runner.clear_head_lock()
         if sync_markers:
             self._sync_interactive_markers()
         if sync_params:
@@ -484,9 +488,9 @@ class CupTransferNode(Node):
         is_drop = feedback.event_type == InteractiveMarkerFeedback.MOUSE_UP
         raw_xy = (feedback.pose.position.x, feedback.pose.position.y)
         if feedback.marker_name == "head":
-            mx = max(0.36, min(0.64, float(feedback.pose.position.x)))
-            my = max(-0.24, min(0.24, float(feedback.pose.position.y)))
-            mz = max(0.20, min(0.42, float(feedback.pose.position.z)))
+            mx = max(0.25, min(1.10, float(feedback.pose.position.x)))
+            my = max(-0.50, min(0.50, float(feedback.pose.position.y)))
+            mz = max(0.15, min(0.78, float(feedback.pose.position.z)))
             try:
                 self._set_mouth_position((mx, my, mz), sync_markers=False, sync_params=is_drop)
             except ValueError:
@@ -599,6 +603,23 @@ class CupTransferNode(Node):
         self.active = True
         response.success = True
         response.message = "Reset the simulated cup and started a new transfer"
+        return response
+
+    def _locate_head(self, _request, response):
+        if self.safety_latched:
+            response.message = "已触发软件急停锁止，请先点击「解除软件锁止」"
+            return response
+        if self._scene_busy():
+            response.message = "机械臂正在运行中，请稍候"
+            return response
+        try:
+            self.runner.start(self.positions, locate_head=True)
+        except RuntimeError as exc:
+            response.message = str(exc)
+            return response
+        self.auto_pending = False
+        response.success = True
+        response.message = "已启动腕部头部 3D 识别（正在移动至观测位并锁定嘴部位置）"
         return response
 
     def _serve_to_mouth(self, _request, response):
@@ -1029,7 +1050,10 @@ class CupTransferNode(Node):
         }
         if self.runner is not None:
             rec_pick = (observed.get("cup") if observed is not None else self.positions[0])
-            rec_tray = (observed.get("tray") if observed is not None else self.positions[1])
+            rec_tray = (
+                (observed.get("tray") or self.runner.last_tray_xy() or self.positions[1])
+                if observed is not None else self.positions[1]
+            )
             rec = self.runner.recommend_angle(rec_pick, rec_tray)
             manual_pitch = float(self.runner.grasp_pitch_deg)
             status_payload.update({
@@ -1044,6 +1068,10 @@ class CupTransferNode(Node):
                 "grasp_radial_offset_m": float(self.runner.grasp_radial_offset_m),
                 "motion_speed_scale": float(self.runner.motion_speed_scale),
                 "ibvs_enabled": self.runner.wrist_ibvs is not None,
+                **(
+                    self.runner.live_wrist_mouth_status()
+                    if hasattr(self.runner, "live_wrist_mouth_status") else {}
+                ),
             })
         self.status_pub.publish(String(data=json.dumps(status_payload)))
 
