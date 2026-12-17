@@ -35,6 +35,7 @@ from .moveit_transfer import (
     SIDE_PUSH_MAX_PITCH_DEG,
     GraspAngleRecommendation,
     MoveItTransfer,
+    effective_place_radial_offset,
     effective_radial_offset,
     effective_z_offset,
     joint_state,
@@ -313,17 +314,37 @@ class TransferRun:
                 updates[name] = val
             elif name in ("allow_soft_cup_grasp", "auto_home_after_transfer", "auto_locate_head_before_serve"):
                 updates[name] = bool(value)
+        changed = {}
         for name, val in updates.items():
+            prev = getattr(self, name, None)
+            if isinstance(val, float) and isinstance(prev, (int, float)):
+                if abs(val - float(prev)) > 1e-9:
+                    changed[name] = val
+            elif prev != val:
+                changed[name] = val
             setattr(self, name, val)
         if "motion_speed_scale" in updates:
             self.planner.speed_scale = float(self.motion_speed_scale)
+        if changed and hasattr(self.node, "persist_user_settings"):
+            self.node.persist_user_settings(changed)
         if updates:
             self._recommend_cache = None
+            if hasattr(self.node, "_scene_dirty"):
+                self.node._scene_dirty = True
             summary = ", ".join(f"{k}={v}" for k, v in updates.items())
             self.node.get_logger().info(f"Updated transfer parameters: {summary}")
         return SetParametersResult(successful=True)
 
-    def recommend_angle(self, pick, tray, *, target=None, pick_on_tray=None, place_on_tray=None):
+    def recommend_angle(
+        self,
+        pick,
+        tray,
+        *,
+        target=None,
+        pick_on_tray=None,
+        place_on_tray=None,
+        exact=False,
+    ):
         if pick is None or tray is None:
             return GraspAngleRecommendation(None, "", "等待识别杯子和托盘", 0.0, 0.0)
         place_xy = tray if target is None else target
@@ -333,9 +354,15 @@ class TransferRun:
             place_on_tray = (target is None) or point_inside_tray(place_xy, tray, margin=0.004)
         prefer_side_push = (not self.execute) or (self.wrist_ibvs is not None)
         auto_radial_comp = bool(self.execute)
+        if exact:
+            q_xy = lambda v: round(float(v), 3)
+        else:
+            # Quantize UI recommendation lookup to 5 mm so minor overhead camera jitter
+            # does not trigger repeated MuJoCo IK sweeps on every frame.
+            q_xy = lambda v: round(float(v) * 200.0) / 200.0
         key = (
-            round(float(pick[0]), 3), round(float(pick[1]), 3),
-            round(float(place_xy[0]), 3), round(float(place_xy[1]), 3),
+            q_xy(pick[0]), q_xy(pick[1]),
+            q_xy(place_xy[0]), q_xy(place_xy[1]),
             round(float(self.grasp_z_offset_m), 3), round(float(self.place_z_offset_m), 3),
             round(float(self.grasp_radial_offset_m), 3),
             prefer_side_push,
@@ -366,7 +393,7 @@ class TransferRun:
         if self.grasp_pitch_deg > 0.0:
             return float(self.grasp_pitch_deg), False
         rec = self.recommend_angle(
-            pick, tray, target=target, pick_on_tray=pick_on_tray, place_on_tray=place_on_tray,
+            pick, tray, target=target, pick_on_tray=pick_on_tray, place_on_tray=place_on_tray, exact=True,
         )
         if rec.pitch_deg is None:
             raise RuntimeError(f"当前位置无可行抓取角度（{rec.reason}）")
@@ -385,8 +412,8 @@ class TransferRun:
 
         if math.hypot(goal[0] - float(pick[0]), goal[1] - float(pick[1])) < 0.018:
             raise RuntimeError("杯子已在目标位置附近，无需重复搬运")
-        margin = np.array((CUP_RIM_RADIUS, CUP_RIM_RADIUS))
-        if np.any(np.abs(np.asarray(goal) - np.asarray(TABLE_XY)) + margin + 0.006 > np.asarray(TABLE_HALF)):
+        margin = np.array((CUP_BOTTOM_RADIUS, CUP_BOTTOM_RADIUS))
+        if np.any(np.abs(np.asarray(goal) - np.asarray(TABLE_XY)) + margin > np.asarray(TABLE_HALF)):
             raise RuntimeError(
                 f"目标位置 ({goal[0] * 100:.1f}, {goal[1] * 100:.1f}) cm 超出桌面范围，请减小步长或换个方向"
             )
@@ -627,10 +654,15 @@ class TransferRun:
             entry = self.objects.get("tray")
             return entry[1] if entry is not None else None
 
+    @staticmethod
+    def _tray_fits_table(xy) -> bool:
+        tray_margin = np.array((max(0.03, TRAY_HALF[0] - 0.020), max(0.03, TRAY_HALF[1] - 0.020)))
+        return bool(np.all(np.abs(np.asarray(xy, dtype=float) - np.asarray(TABLE_XY)) + tray_margin <= np.asarray(TABLE_HALF)))
+
     def _fallback_tray_xy(self, pick, *, target=None):
         """Return last known tray XY when occluded (e.g. cup sitting inside tray), or a safe placeholder."""
         remembered = self.last_tray_xy()
-        if remembered is not None:
+        if remembered is not None and self._tray_fits_table(remembered):
             return remembered
         overlap = np.array(TRAY_HALF) + CUP_RIM_RADIUS + 0.020
         avoid = [np.asarray(pick, dtype=float)]
@@ -653,7 +685,7 @@ class TransferRun:
             raise RuntimeError("等待相机识别：杯子")
         cup = visible["cup"]
         tray = visible.get("tray")
-        if tray is None:
+        if tray is None or (not self._tray_fits_table(tray) and not point_inside_tray(cup, tray)):
             tray = self._fallback_tray_xy(cup, target=target_xy)
         return cup, tray
 
@@ -686,20 +718,25 @@ class TransferRun:
                         return visible["cup"], visible["tray"]
                 else:
                     cup = visible["cup"]
-                    tray = visible.get("tray") or self._fallback_tray_xy(cup, target=target_xy)
+                    tray = visible.get("tray")
+                    if tray is None or (not self._tray_fits_table(tray) and not point_inside_tray(cup, tray)):
+                        tray = self._fallback_tray_xy(cup, target=target_xy)
                     return cup, tray
             time.sleep(0.02)
         raise RuntimeError("回正后未收到新的杯子和托盘检测" if require_tray else "回正后未收到新的杯子检测")
 
     def _live_joints(self):
         state = self.arm_state
-        if state is None or time.monotonic() - state[0] > self.joint_feedback_timeout:
-            raise RuntimeError("真机关节反馈超时")
+        if state is None:
+            raise RuntimeError("真机关节反馈超时（未收到反馈）")
+        age = time.monotonic() - state[0]
+        if age > self.joint_feedback_timeout:
+            raise RuntimeError(f"真机关节反馈超时（{age:.2f}s 未更新）")
         return state[1:]
 
     @property
     def joint_feedback_timeout(self):
-        return 0.35 if self.execute else 0.75
+        return 0.85 if self.execute else 1.0
 
     def controller_status(self):
         status = self.status
@@ -715,7 +752,7 @@ class TransferRun:
         self._live_joints()
         status, motor = self.status, self.motor
         now = time.monotonic()
-        if status is None or now - status[0] > 1.5 or motor is None or now - motor[0] > 0.35:
+        if status is None or now - status[0] > 1.5 or motor is None or now - motor[0] > 0.85:
             raise RuntimeError("Physical controller or gripper feedback is stale")
         msg = status[1]
         if not msg.enabled or not msg.control_loop_active or msg.error_codes or (
@@ -1422,14 +1459,16 @@ class TransferRun:
         strategy = "水平侧推" if pitch_deg <= SIDE_PUSH_MAX_PITCH_DEG else "斜上抓取"
         prefix = f"{task_label} · " if task_label else ""
         r_cup = math.hypot(float(pick[0]), float(pick[1]))
-        r_place = math.hypot(float(place_xy[0]), float(place_xy[1]))
         eff_radial = effective_radial_offset(self.grasp_radial_offset_m, pitch_deg)
+        eff_place_radial = effective_place_radial_offset(self.grasp_radial_offset_m, pitch_deg)
+        r_place = math.hypot(float(place_xy[0]), float(place_xy[1])) + eff_place_radial
         eff_gz = effective_z_offset(self.grasp_z_offset_m, r_cup, pitch_deg, eff_radial)
-        eff_pz = effective_z_offset(self.place_z_offset_m, r_place, pitch_deg, eff_radial)
+        eff_pz = effective_z_offset(self.place_z_offset_m, r_place, pitch_deg, eff_place_radial)
         self.node.get_logger().info(
             f"[Auto-Z] pitch={pitch_deg:.0f}°, r_cup={r_cup*100:.1f}cm -> grasp_z_off={eff_gz*1000:.1f}mm "
             f"(base {self.grasp_z_offset_m*1000:.1f}mm); r_place={r_place*100:.1f}cm -> place_z_off={eff_pz*1000:.1f}mm "
-            f"(base {self.place_z_offset_m*1000:.1f}mm), eff_radial={eff_radial*1000:+.1f}mm"
+            f"(base {self.place_z_offset_m*1000:.1f}mm), eff_radial={eff_radial*1000:+.1f}mm, "
+            f"place_radial={eff_place_radial*1000:+.1f}mm"
         )
         self.locked_objects = {"cup": pick, "tray": tray}
         self.stage = f"{prefix}纯顶视规划 ({pitch_deg:.0f}° {strategy})"
@@ -1661,9 +1700,11 @@ class TransferRun:
             clamped_r = float(np.clip(local_raw[0], -0.030, 0.035))
         else:
             # At close radii (<28 cm), 25-deg wrist camera sits higher than at the 38 cm calibration point,
-            # creating a systematic negative radial parallax (-14..-18 mm) that pulls 45 deg grasps behind the cup.
+            # creating negative radial parallax; at far radii (>42 cm), extra arm sag lowers the camera
+            # and creates positive radial parallax that would over-push into the cup.
             min_r_clamp = -0.002 if r_overhead < 0.28 else -0.010
-            clamped_r = float(np.clip(local_raw[0], min_r_clamp, 0.010))
+            max_r_clamp = 0.004 if r_overhead > 0.42 else 0.010
+            clamped_r = float(np.clip(local_raw[0], min_r_clamp, max_r_clamp))
         clamped_t = float(np.clip(local_raw[1], -0.028, 0.028))
         if ibvs_valid:
             self._last_ibvs_tangential_m = clamped_t
@@ -1685,11 +1726,15 @@ class TransferRun:
         place_center_xy = (float(place_target[0]), float(place_target[1]))
         if ibvs_valid:
             local_hand_eye = rot2d.T @ (current_pick - overhead_arr)
-            r_transfer_lim = 0.030 if steep_aligned else 0.008
-            local_transfer = np.array([
-                float(np.clip(local_hand_eye[0], -r_transfer_lim, r_transfer_lim)),
-                float(np.clip(local_hand_eye[1], -0.028, 0.028)),
-            ], dtype=np.float64)
+            if steep_aligned:
+                r_transfer = float(np.clip(local_hand_eye[0], -0.030, 0.030))
+                t_transfer = float(np.clip(local_hand_eye[1], -0.028, 0.028))
+            else:
+                # Cap hand-eye transfer in 25 deg mode so local ArUco/perspective distortion at one
+                # corner of the table (e.g. +21 mm tangential) never shifts the tray on the other side.
+                r_transfer = float(np.clip(local_hand_eye[0], -0.004, 0.010))
+                t_transfer = float(np.clip(local_hand_eye[1], -0.008, 0.008))
+            local_transfer = np.array([r_transfer, t_transfer], dtype=np.float64)
             target_yaw = math.atan2(float(place_target[1]), float(place_target[0]))
             ct, st = math.cos(target_yaw), math.sin(target_yaw)
             target_shift = np.array([[ct, -st], [st, ct]], dtype=np.float64) @ local_transfer
@@ -1700,16 +1745,21 @@ class TransferRun:
                 f"steep_aligned={steep_aligned}, symmetric_radial={self.grasp_radial_offset_m*1000:+.1f}mm"
             )
         r_cup = math.hypot(refined_pick[0], refined_pick[1])
-        r_tray = math.hypot(place_center_xy[0], place_center_xy[1])
         eff_radial = effective_radial_offset(
             self.grasp_radial_offset_m, effective_pitch, auto_compensate=not steep_aligned,
         )
+        eff_place_radial = effective_place_radial_offset(
+            self.grasp_radial_offset_m, effective_pitch, auto_compensate=not steep_aligned,
+            place_compensate=True,
+        )
+        r_tray = math.hypot(place_center_xy[0], place_center_xy[1]) + eff_place_radial
         eff_gz = effective_z_offset(self.grasp_z_offset_m, r_cup, effective_pitch, eff_radial)
-        eff_pz = effective_z_offset(self.place_z_offset_m, r_tray, effective_pitch, eff_radial)
+        eff_pz = effective_z_offset(self.place_z_offset_m, r_tray, effective_pitch, eff_place_radial)
         self.node.get_logger().info(
             f"[Auto-Z] pitch={effective_pitch:.0f}°, r_cup={r_cup*100:.1f}cm -> grasp_z_off={eff_gz*1000:.1f}mm "
             f"(base {self.grasp_z_offset_m*1000:.1f}mm); r_place={r_tray*100:.1f}cm -> place_z_off={eff_pz*1000:.1f}mm "
-            f"(base {self.place_z_offset_m*1000:.1f}mm), eff_radial={eff_radial*1000:+.1f}mm (steep_aligned={steep_aligned})"
+            f"(base {self.place_z_offset_m*1000:.1f}mm), eff_radial={eff_radial*1000:+.1f}mm, "
+            f"place_radial={eff_place_radial*1000:+.1f}mm (steep_aligned={steep_aligned})"
         )
         strategy = "水平侧推" if effective_pitch <= SIDE_PUSH_MAX_PITCH_DEG else "斜上抓取"
         self.stage = f"{prefix}阶段三：规划 {effective_pitch:.0f}° {strategy}与放置路径"

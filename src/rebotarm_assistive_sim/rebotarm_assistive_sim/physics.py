@@ -247,19 +247,28 @@ class CupTransfer:
         self.reset()
 
     def _check_layout(self):
-        points = [(self.pick, (CUP_RIM_RADIUS, CUP_RIM_RADIUS)), (self.tray, TRAY_HALF)]
+        # Use physical base support-footprint margins (cup bottom 2.5 cm; tray base minus rim flare)
+        # so objects visibly inside the 60 cm tabletop are not rejected during IBVS refinement.
+        cup_margin = (CUP_BOTTOM_RADIUS, CUP_BOTTOM_RADIUS)
+        tray_margin = (max(0.03, TRAY_HALF[0] - 0.020), max(0.03, TRAY_HALF[1] - 0.020))
+        points = [
+            ("杯子", self.pick, cup_margin),
+            ("托盘", self.tray, tray_margin),
+        ]
         if not np.allclose(self.target, self.tray):
-            points.append((self.target, (CUP_RIM_RADIUS, CUP_RIM_RADIUS)))
-        for point, margin in points:
+            points.append(("目标点", self.target, cup_margin))
+        for label, point, margin in points:
             if point.shape != (2,) or not np.all(np.isfinite(point)):
-                raise ValueError("cup, tray and target positions must each contain two finite coordinates")
-            if np.any(np.abs(point - TABLE_XY) + margin + 0.006 > TABLE_HALF):
-                raise ValueError("cup, tray and target must fit inside the table")
+                raise ValueError(f"{label}坐标无效（包含非有限值）")
+            if np.any(np.abs(point - TABLE_XY) + margin > TABLE_HALF):
+                raise ValueError(
+                    f"{label}位置 ({point[0] * 100:.1f}, {point[1] * 100:.1f}) cm 超出桌面允许范围，请往桌面内侧稍移 (must fit inside the table)"
+                )
         overlap_thresh = np.array(TRAY_HALF) + CUP_RIM_RADIUS + 0.014
         if not self.pick_on_tray and np.all(np.abs(self.pick - self.tray) < overlap_thresh):
-            raise ValueError("cup and tray starting areas overlap")
+            raise ValueError("杯子与托盘边缘过于接近或重叠 (cup and tray overlap)")
         if not self.place_on_tray and np.all(np.abs(self.target - self.tray) < overlap_thresh):
-            raise ValueError("target placement overlaps tray edge")
+            raise ValueError("目标放置点与托盘边缘重叠 (target overlaps tray)")
 
     def _joint_addresses(self, names):
         return (

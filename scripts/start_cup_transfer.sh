@@ -5,7 +5,7 @@ PROJECT_DIR="/home/syh/project"
 cd "$PROJECT_DIR"
 
 MODE="dual"
-TARGET="sim"
+TARGET="real"
 EXTRA_ARGS=()
 
 while [[ $# -gt 0 ]]; do
@@ -36,11 +36,11 @@ while [[ $# -gt 0 ]]; do
             ;;
         -h|--help)
             echo "用法: $0 [--mode overhead|dual] [--sim|--real] [额外 ros2 launch 参数...]"
-            echo "  默认先启动仿真模式（无需连接真机与相机），启动后可在 RViz 面板点击「连接真机」或终端按 r 切换"
+            echo "  默认优先连接真机（未检测到真机或顶部相机时自动回退仿真），运行中可在 RViz 面板随时切换"
             echo "  --mode overhead  真机采用纯顶视 ArUco 定位（不启动腕部相机）"
             echo "  --mode dual      真机采用顶视 ArUco + 腕部 IBVS 双重定位（默认）"
-            echo "  --sim            默认：先启动 MuJoCo + MoveIt 2 + RViz 仿真"
-            echo "  --real           启动时直接尝试连接真机（失败自动回退仿真）"
+            echo "  --real           默认：启动时优先连接真机（未检测到真机自动回退仿真）"
+            echo "  --sim            直接以 MuJoCo + MoveIt 2 + RViz 纯仿真模式启动"
             exit 0
             ;;
         *)

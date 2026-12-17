@@ -673,3 +673,56 @@ def test_new_calibration_invalidates_lock_and_invalid_file_blocks_serve(tmp_path
     with pytest.raises(RuntimeError, match="外参不可用"):
         runner._serve_to_mouth((PICK, TRAY), (0.53, 0, 0.40), 0.10)
     assert runner.wrist_extrinsics is None
+
+
+def test_hardware_side_push_place_radial_compensation():
+    pytest.importorskip("moveit_msgs.srv")
+    from rebotarm_assistive_sim.moveit_transfer import (
+        HARDWARE_SIDE_PUSH_PLACE_RADIAL_M,
+        effective_place_radial_offset,
+        effective_radial_offset,
+    )
+
+    assert effective_radial_offset(0.0, 25.0, auto_compensate=True) == pytest.approx(0.0)
+    assert effective_radial_offset(0.0, 35.0, auto_compensate=True) == pytest.approx(0.011)
+    assert effective_place_radial_offset(0.0, 25.0, auto_compensate=True) == pytest.approx(
+        HARDWARE_SIDE_PUSH_PLACE_RADIAL_M
+    )
+    assert effective_radial_offset(0.0, 25.0, auto_compensate=False) == pytest.approx(0.0)
+    assert effective_place_radial_offset(0.0, 25.0, auto_compensate=False) == pytest.approx(0.0)
+    assert effective_place_radial_offset(0.0, 45.0, auto_compensate=True) == pytest.approx(
+        effective_radial_offset(0.0, 45.0, auto_compensate=True)
+    )
+
+
+def test_user_settings_persistence_isolated_by_profile(tmp_path):
+    from rebotarm_assistive_sim.user_settings import load_profile_settings, save_profile_settings
+
+    settings_file = tmp_path / "user-settings.json"
+    assert load_profile_settings(settings_file, "real_dual") == {}
+
+    assert save_profile_settings(
+        settings_file,
+        "real_dual",
+        {
+            "place_z_offset_m": 0.039,
+            "grasp_close_margin_m": 0.011,
+            "motion_speed_scale": 1.3,
+            "auto_locate_head_before_serve": False,
+            "grasp_z_offset_m": 99.0,  # out of range -> ignored
+            "unknown_key": 123,
+        },
+    ) is True
+    # Saving identical values is a no-op
+    assert save_profile_settings(settings_file, "real_dual", {"place_z_offset_m": 0.039}) is False
+    # Saving another profile preserves the first profile cleanly
+    assert save_profile_settings(settings_file, "sim", {"motion_speed_scale": 1.5}) is True
+
+    assert load_profile_settings(settings_file, "real_dual") == {
+        "place_z_offset_m": 0.039,
+        "grasp_close_margin_m": 0.011,
+        "motion_speed_scale": 1.3,
+        "auto_locate_head_before_serve": False,
+    }
+    assert load_profile_settings(settings_file, "sim") == {"motion_speed_scale": 1.5}
+    assert load_profile_settings(settings_file, "real_overhead") == {}

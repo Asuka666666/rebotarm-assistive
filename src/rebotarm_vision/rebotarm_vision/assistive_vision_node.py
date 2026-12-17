@@ -17,7 +17,7 @@ import rclpy
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
-from rclpy.qos import DurabilityPolicy, QoSProfile
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rebotarm_msgs.msg import ArmStatus
 from sensor_msgs.msg import Image
 from std_msgs.msg import String
@@ -322,8 +322,9 @@ class AssistiveVisionNode(Node):
         self._worker_thread.start()
 
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        preview_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
         self.state_pub = self.create_publisher(String, f"{self.ns}/vision/state", latched)
-        self.image_pub = self.create_publisher(Image, f"{self.ns}/vision/annotated_image", 1)
+        self.image_pub = self.create_publisher(Image, f"{self.ns}/vision/annotated_image", preview_qos)
 
         self.create_subscription(
             String, f"{self.ns}/status", self._on_cup_status, latched, callback_group=self.cb
@@ -715,13 +716,18 @@ class AssistiveVisionNode(Node):
                         hand_landmarks_px=hand_lms_px,
                         face_landmarks_px=face_lms_px,
                     )
+                    pub_vis = vis
+                    ph, pw = pub_vis.shape[:2]
+                    if pw > 400:
+                        scale = 400.0 / pw
+                        pub_vis = cv2.resize(pub_vis, (400, max(1, round(ph * scale))), interpolation=cv2.INTER_AREA)
                     img_msg = Image()
                     img_msg.header.stamp = stamp
                     img_msg.header.frame_id = "user_camera"
-                    img_msg.height, img_msg.width = vis.shape[:2]
+                    img_msg.height, img_msg.width = pub_vis.shape[:2]
                     img_msg.encoding = "bgr8"
                     img_msg.step = img_msg.width * 3
-                    img_msg.data = vis.tobytes()
+                    img_msg.data = pub_vis.tobytes()
                     self.image_pub.publish(img_msg)
 
                 dt = time.monotonic() - t0

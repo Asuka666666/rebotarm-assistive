@@ -2,6 +2,7 @@
 #include <QComboBox>
 #include <QDoubleSpinBox>
 #include <QKeyEvent>
+#include <QWheelEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
@@ -43,6 +44,8 @@ int main(int argc, char **argv) {
       "/cup_transfer/arm_status", rclcpp::QoS(1).transient_local());
     auto cup_json_status = node->create_publisher<std_msgs::msg::String>(
       "/cup_transfer/status", rclcpp::QoS(1).transient_local());
+    auto cup_mode_state = node->create_publisher<std_msgs::msg::String>(
+      "/cup_transfer/mode_state", rclcpp::QoS(1).transient_local());
     bool home_received = false;
     bool scan_serve_received = false, scan_stop_received = false, scan_release_received = false;
     double last_pitch_param = -1.0;
@@ -108,24 +111,33 @@ int main(int argc, char **argv) {
         break;
       }
     }
-    QDoubleSpinBox *pitch_spin = nullptr;
+    QDoubleSpinBox *pitch_spin = nullptr, *grasp_z_spin = nullptr;
     for (auto *sp : panel->findChildren<QDoubleSpinBox *>()) {
       if (sp->suffix() == QString::fromUtf8("°")) {
         pitch_spin = sp;
-        break;
+      } else if (sp->suffix() == QString::fromUtf8(" mm") && sp->minimum() == -50.0 && !grasp_z_spin) {
+        grasp_z_spin = sp;
       }
     }
-    if (!pitch_mode || !pitch_mode->isVisible() || !pitch_spin) return 2;
+    if (!pitch_mode || !pitch_mode->isVisible() || !pitch_spin || !grasp_z_spin) return 2;
+    {
+      const double before = grasp_z_spin->value();
+      QWheelEvent wheel(QPointF(5, 5), QPointF(5, 5), QPoint(0, 0), QPoint(0, 120),
+                        Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+      QApplication::sendEvent(grasp_z_spin, &wheel);
+      if (wheel.isAccepted() || grasp_z_spin->value() != before) return 4;
+    }
     auto cam_panel = loader.createSharedInstance("rebotarm_rviz_panel/CameraPanel");
     if (!cam_panel) return 3;
     cam_panel->resize(360, 600);
     cam_panel->show();
     cam_panel.reset();
     std_msgs::msg::String status_json;
-    status_json.data = R"({"grasp_pitch_mode":"auto","grasp_pitch_deg":0.0,"recommended_pitch_deg":55.0,"recommended_strategy":"斜上抓取","recommended_reason":"距底座 20 cm，25° 不可达，推荐 55° 斜上抓取","grasp_z_offset_m":0.045,"place_z_offset_m":0.053})";
+    status_json.data = R"({"session_id":"sim-1","hardware_mode":true,"grasp_pitch_mode":"auto","grasp_pitch_deg":0.0,"recommended_pitch_deg":55.0,"recommended_strategy":"斜上抓取","recommended_reason":"距底座 20 cm，25° 不可达，推荐 55° 斜上抓取","grasp_z_offset_m":0.045,"place_z_offset_m":0.053})";
     cup_json_status->publish(status_json);
     int ticks = 0;
     int phase = 0;
+    bool mode_resync_ok = false;
     auto confirm_disable = [&](QMessageBox::StandardButton choice) {
       QTimer::singleShot(0, [&panel, choice]() {
         if (auto *dialog = panel->findChild<QMessageBox *>()) dialog->button(choice)->click();
@@ -187,8 +199,22 @@ int main(int argc, char **argv) {
       if (phase == 7 && scan_stop_received) {
         if (ticks % 16 == 0) press_space();  // Locked -> safety_release (respects 400ms debounce)
       }
-      if (scan_release_received) {
+      if (phase == 7 && scan_release_received) {
         scan_button->click();
+        std_msgs::msg::String switching_msg;
+        switching_msg.data = R"({"switching":true,"target":"real","vision_mode":"overhead","message":"正在当前窗口切换至单相机模式…"})";
+        cup_mode_state->publish(switching_msg);
+        phase = 8;
+      } else if (phase == 8 && !return_button->isEnabled()) {
+        std_msgs::msg::String done_msg;
+        done_msg.data = R"({"switching":false,"target":"real","vision_mode":"overhead","message":""})";
+        cup_mode_state->publish(done_msg);
+        std_msgs::msg::String next_session_json;
+        next_session_json.data = R"({"session_id":"hw-2","hardware_mode":true,"ibvs_enabled":false,"grasp_pitch_mode":"auto","grasp_pitch_deg":0.0,"recommended_pitch_deg":25.0,"recommended_strategy":"水平侧推","recommended_reason":"距底座 32 cm，推荐 25° 水平侧推","grasp_z_offset_m":0.012,"place_z_offset_m":0.015})";
+        cup_json_status->publish(next_session_json);
+        phase = 9;
+      } else if (phase == 9 && return_button->isEnabled() && std::abs(grasp_z_spin->value() - 12.0) < 0.2) {
+        mode_resync_ok = true;
         app.quit();
       }
       if (++ticks > 300) app.quit();
@@ -198,7 +224,7 @@ int main(int argc, char **argv) {
     panel.reset();
     rclcpp::shutdown();
     return home_received && enable_requests == 2 && disable_requests == 1 && last_pitch_param == 60.0 &&
-      scan_serve_received && scan_stop_received && scan_release_received ? 0 : 1;
+      scan_serve_received && scan_stop_received && scan_release_received && mode_resync_ok ? 0 : 1;
   }
   QPushButton *home_button = nullptr, *stop_button = nullptr, *release_button = nullptr;
   for (auto button : panel->findChildren<QPushButton *>()) {

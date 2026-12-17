@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Interactive mode-switching supervisor for B601 DM cup transfer (defaults to simulation).
+"""Interactive mode-switching supervisor for B601 DM cup transfer (defaults to real hardware with sim fallback).
 
-Starts in pure MuJoCo + MoveIt 2 + RViz simulation without requiring hardware or cameras,
-and exposes /cup_transfer/connect_hardware and /cup_transfer/switch_simulation Trigger
-services (plus terminal keys r/s/q) so the user can connect to real hardware after launch.
+Tries to connect real hardware + cameras on startup and falls back automatically to MuJoCo + MoveIt 2 + RViz
+simulation if hardware or overhead camera is not detected. Exposes /cup_transfer/connect_hardware* and
+/cup_transfer/switch_simulation Trigger services (plus terminal keys d/o/s/q) for same-window mode switching.
 """
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from pathlib import Path
 import select
@@ -17,16 +18,19 @@ import sys
 import threading
 import time
 
+from ament_index_python.packages import get_package_share_directory
 import rclpy
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile
 from rebotarm_msgs.msg import ArmStatus
+from std_msgs.msg import String
 from std_srvs.srv import Trigger
 
 
 PROJECT_DIR = Path("/home/syh/project")
+USER_SETTINGS_FILE = PROJECT_DIR / "build/cup-transfer-user-settings.json"
 
 
 def _driver_pid_file() -> Path:
@@ -109,21 +113,40 @@ def find_overhead_camera() -> str:
     return ""
 
 
+def _parse_rviz_extra_args(extra_args: list[str]) -> tuple[bool, list[str]]:
+    use_rviz = True
+    filtered: list[str] = []
+    for arg in extra_args:
+        if arg.startswith("use_rviz:="):
+            val = arg.split(":=", 1)[1].strip().lower()
+            use_rviz = val in ("true", "1", "yes")
+        else:
+            filtered.append(arg)
+    return use_rviz, filtered
+
+
 class CupTransferSupervisor(Node):
     def __init__(self, *, vision_mode: str, initial_target: str, extra_args: list[str]):
         super().__init__("cup_transfer_mode_manager")
         self.vision_mode = vision_mode  # "dual" | "overhead"
-        self.extra_args = list(extra_args)
+        self.use_rviz, self.extra_args = _parse_rviz_extra_args(list(extra_args))
         self.lock = threading.RLock()
+        self.proc_lock = threading.Lock()
         self.current_target = "stopped"  # "sim" | "real" | "stopped"
         self.switching = False
         self.should_exit = threading.Event()
+        self.rviz_proc: subprocess.Popen | None = None
         self.launch_proc: subprocess.Popen | None = None
         self.driver_proc: subprocess.Popen | None = None
         self.driver_arm_status: ArmStatus | None = None
 
         cb = ReentrantCallbackGroup()
         self.stop_client = self.create_client(Trigger, "/cup_transfer/safety_stop", callback_group=cb)
+        self.mode_state_pub = self.create_publisher(
+            String,
+            "/cup_transfer/mode_state",
+            QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL),
+        )
         self.create_subscription(
             ArmStatus,
             "/rebotarm/arm_status",
@@ -138,6 +161,47 @@ class CupTransferSupervisor(Node):
 
         self._start_initial(initial_target)
         self.create_timer(0.5, self._monitor_child)
+
+    def _publish_mode_state(
+        self,
+        *,
+        switching: bool,
+        target: str | None = None,
+        vision_mode: str | None = None,
+        message: str = "",
+    ):
+        payload = {
+            "switching": bool(switching),
+            "target": target or self.current_target,
+            "vision_mode": vision_mode or self.vision_mode,
+            "message": message,
+        }
+        try:
+            self.mode_state_pub.publish(String(data=json.dumps(payload, ensure_ascii=False)))
+        except Exception:
+            pass
+
+    @staticmethod
+    def _rviz_config_path() -> Path:
+        try:
+            cfg = Path(get_package_share_directory("rebotarm_assistive_sim")) / "rviz/cup_transfer.rviz"
+            if cfg.is_file():
+                return cfg
+        except Exception:
+            pass
+        return PROJECT_DIR / "src/rebotarm_assistive_sim/rviz/cup_transfer.rviz"
+
+    def _ensure_rviz(self):
+        if not self.use_rviz or self.should_exit.is_set():
+            return
+        if self.rviz_proc is not None and self.rviz_proc.poll() is None:
+            return
+        rviz_cfg = self._rviz_config_path()
+        self.rviz_proc = subprocess.Popen(
+            ["rviz2", "-d", str(rviz_cfg)],
+            cwd=str(PROJECT_DIR),
+            start_new_session=True,
+        )
 
     def _start_initial(self, target: str):
         if target == "real":
@@ -222,19 +286,23 @@ class CupTransferSupervisor(Node):
         return False, "等待真机驱动 /reBotArmController 超时，请检查电源与 USB 串口。"
 
     def _launch_args_for(self, target: str, overhead_cam: str = "") -> list[str]:
+        profile = "sim" if target == "sim" else ("real_dual" if self.vision_mode == "dual" else "real_overhead")
         if target == "sim":
             args = [
                 "execute_hardware:=false",
                 "sync_hardware:=false",
                 "auto_start:=false",
-                "use_rviz:=true",
+                "use_rviz:=false",
                 "use_moveit:=true",
                 "auto_home_after_transfer:=true",
+                f"user_settings_file:={USER_SETTINGS_FILE}",
+                f"user_settings_profile:={profile}",
             ]
         else:
             args = [
                 "execute_hardware:=true",
                 "auto_start:=false",
+                "use_rviz:=false",
                 f"camera_device:={overhead_cam}",
                 f"calibration_file:={PROJECT_DIR / 'build/overhead-table-calibration-current.json'}",
                 f"aruco_layout_file:={PROJECT_DIR / 'build/aruco_table_layout.json'}",
@@ -242,13 +310,15 @@ class CupTransferSupervisor(Node):
                 "grasp_radial_offset_m:=0.0",
                 "allow_soft_cup_grasp:=true",
                 "auto_home_after_transfer:=true",
+                f"user_settings_file:={USER_SETTINGS_FILE}",
+                f"user_settings_profile:={profile}",
             ]
             if self.vision_mode == "dual":
                 args += [
                     "wrist_camera_device:=auto",
                     f"wrist_ibvs_calibration_file:={PROJECT_DIR / 'build/wrist-ibvs-calibration.json'}",
                     "grasp_z_offset_m:=0.045",
-                    "place_z_offset_m:=0.047",
+                    "place_z_offset_m:=0.037",
                 ]
                 steep_cal = PROJECT_DIR / "build/wrist-ibvs-calibration-45.json"
                 if steep_cal.is_file():
@@ -258,6 +328,9 @@ class CupTransferSupervisor(Node):
         return args + self.extra_args
 
     def _spawn_cup_transfer(self, target: str, overhead_cam: str = ""):
+        if self.should_exit.is_set():
+            return
+        self._ensure_rviz()
         args = self._launch_args_for(target, overhead_cam)
         cmd = ["ros2", "launch", "rebotarm_assistive_sim", "cup_transfer.launch.py", *args]
         print("", flush=True)
@@ -297,13 +370,16 @@ class CupTransferSupervisor(Node):
             if self.current_target == "sim" and self.launch_proc and self.launch_proc.poll() is None:
                 return True, "当前已在仿真模式"
             self.switching = True
+        self._publish_mode_state(switching=True, target="sim", message="正在当前窗口切回仿真模式，请稍候…")
         try:
-            self._stop_current_launch(stop_driver=True)
-            self._spawn_cup_transfer("sim")
-            return True, "已切换至仿真模式（RViz 正在启动）"
+            with self.proc_lock:
+                self._stop_current_launch(stop_driver=True)
+                self._spawn_cup_transfer("sim")
+            return True, "已切换至仿真模式（当前窗口自动刷新）"
         finally:
             with self.lock:
                 self.switching = False
+            self._publish_mode_state(switching=False)
 
     def switch_to_hardware(self, *, initial: bool = False, vision_mode: str | None = None) -> tuple[bool, str]:
         requested_mode = vision_mode if vision_mode in ("dual", "overhead") else self.vision_mode
@@ -326,27 +402,45 @@ class CupTransferSupervisor(Node):
             self.vision_mode = requested_mode
             mode_label = "双相机（顶视+腕部）" if requested_mode == "dual" else "单相机（纯顶视）"
             if initial:
-                self._stop_current_launch(stop_driver=False)
-                self._spawn_cup_transfer("real", overhead_cam)
-                with self.lock:
-                    self.switching = False
-                return True, f"真机驱动与相机已就绪，正在启动{mode_label}真机模式"
-
-            # Return response to RViz before tearing down the old RViz process
-            def _deferred_restart():
-                time.sleep(0.35)
-                try:
+                self._publish_mode_state(
+                    switching=True,
+                    target="real",
+                    vision_mode=requested_mode,
+                    message=f"正在启动真机 · {mode_label}…",
+                )
+                with self.proc_lock:
                     self._stop_current_launch(stop_driver=False)
                     self._spawn_cup_transfer("real", overhead_cam)
+                with self.lock:
+                    self.switching = False
+                self._publish_mode_state(switching=False)
+                return True, f"真机驱动与相机已就绪，正在启动{mode_label}真机模式"
+
+            # Keep the existing RViz window open and swap only the backend launch nodes asynchronously.
+            self._publish_mode_state(
+                switching=True,
+                target="real",
+                vision_mode=requested_mode,
+                message=f"正在当前窗口切换至真机 · {mode_label}，请稍候…",
+            )
+
+            def _deferred_restart():
+                time.sleep(0.05)
+                try:
+                    with self.proc_lock:
+                        self._stop_current_launch(stop_driver=False)
+                        self._spawn_cup_transfer("real", overhead_cam)
                 finally:
                     with self.lock:
                         self.switching = False
+                    self._publish_mode_state(switching=False)
 
             threading.Thread(target=_deferred_restart, daemon=True).start()
-            return True, f"硬件与相机已就绪，正在切换至真机 · {mode_label}（RViz 将自动重启）"
+            return True, f"硬件与相机已就绪，正在当前窗口切换至真机 · {mode_label}…"
         except Exception as exc:
             with self.lock:
                 self.switching = False
+            self._publish_mode_state(switching=False)
             return False, str(exc)
 
     def _srv_connect_hw(self, _req, res):
@@ -369,34 +463,51 @@ class CupTransferSupervisor(Node):
             if self.switching:
                 res.success, res.message = False, "正在切换运行模式，请稍候"
                 return res
+            if self.current_target == "sim" and self.launch_proc and self.launch_proc.poll() is None:
+                res.success, res.message = True, "当前已在仿真模式"
+                return res
             self.switching = True
 
+        self._publish_mode_state(switching=True, target="sim", message="正在当前窗口断开真机并切回仿真模式，请稍候…")
+
         def _deferred():
-            time.sleep(0.35)
+            time.sleep(0.05)
             try:
-                self._stop_current_launch(stop_driver=True)
-                self._spawn_cup_transfer("sim")
+                with self.proc_lock:
+                    self._stop_current_launch(stop_driver=True)
+                    self._spawn_cup_transfer("sim")
             finally:
                 with self.lock:
                     self.switching = False
+                self._publish_mode_state(switching=False)
 
         threading.Thread(target=_deferred, daemon=True).start()
-        res.success, res.message = True, "正在断开真机并切回仿真模式（RViz 将自动重启）"
+        res.success, res.message = True, "正在当前窗口断开真机并切回仿真模式…"
         return res
 
     def _monitor_child(self):
         with self.lock:
+            if self.rviz_proc is not None:
+                rviz_code = self.rviz_proc.poll()
+                if rviz_code is not None:
+                    print(f"\n[reBotArm] RViz 窗口已关闭 (code={rviz_code})，正在退出系统。", flush=True)
+                    self.should_exit.set()
+                    return
             if self.switching or self.launch_proc is None:
                 return
             code = self.launch_proc.poll()
             if code is not None:
-                print(f"\n[reBotArm] RViz / 任务窗口已退出 (code={code})。", flush=True)
+                print(f"\n[reBotArm] 后台任务进程已退出 (code={code})。", flush=True)
                 self.should_exit.set()
 
     def shutdown(self):
+        self.should_exit.set()
         with self.lock:
             self.switching = True
+        with self.proc_lock:
             self._stop_current_launch(stop_driver=True)
+            self._terminate_proc(self.rviz_proc, wait_sec=2.5)
+            self.rviz_proc = None
 
 
 def _stdin_loop(supervisor: CupTransferSupervisor):
@@ -461,7 +572,7 @@ def _stop_previous_instance():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=("dual", "overhead"), default="dual")
-    parser.add_argument("--target", choices=("sim", "real"), default="sim")
+    parser.add_argument("--target", choices=("sim", "real"), default="real")
     args, extra = parser.parse_known_args()
 
     _stop_previous_instance()

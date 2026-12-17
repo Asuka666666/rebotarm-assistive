@@ -2,10 +2,12 @@
 
 import json
 import math
+import os
 from pathlib import Path
 import random
 import signal
 from threading import Event
+import time
 
 from ament_index_python.packages import get_package_share_directory
 from geometry_msgs.msg import Point, Pose
@@ -42,6 +44,7 @@ from .physics import (
     TRAY_HALF,
     CupTransfer,
 )
+from .user_settings import load_profile_settings, save_profile_settings
 
 try:
     from interactive_markers import InteractiveMarkerServer
@@ -52,6 +55,7 @@ except ImportError:  # pragma: no cover
 class CupTransferNode(Node):
     def __init__(self):
         super().__init__("physics")
+        self.session_id = f"{os.getpid()}-{time.monotonic_ns()}"
         self.declare_parameter("cup_x", 0.32)
         self.declare_parameter("cup_y", -0.135)
         self.declare_parameter("tray_x", 0.35)
@@ -68,6 +72,8 @@ class CupTransferNode(Node):
         self.declare_parameter("use_moveit", True)
         self.declare_parameter("sync_hardware", False)
         self.declare_parameter("execute_hardware", False)
+        self.declare_parameter("user_settings_file", "")
+        self.declare_parameter("user_settings_profile", "")
         pick = tuple(self.get_parameter(f"cup_{axis}").value for axis in "xy")
         tray = tuple(self.get_parameter(f"tray_{axis}").value for axis in "xy")
         self.target_xy = (
@@ -100,10 +106,23 @@ class CupTransferNode(Node):
         )
         self.runner = None
         self.auto_pending = use_moveit and self.get_parameter("auto_start").value
+        self._restoring_settings = False
+        self._settings_file = str(self.get_parameter("user_settings_file").value or "").strip()
+        self._settings_profile = str(self.get_parameter("user_settings_profile").value or "").strip()
         if use_moveit:
             from .transfer_run import TransferRun
             self.runner = TransferRun(self, urdf, self.get_parameter("sync_hardware").value)
+        if self._settings_file and not self._settings_profile:
+            if self.runner and self.runner.execute:
+                self._settings_profile = "real_dual" if self.runner.wrist_ibvs is not None else "real_overhead"
+            else:
+                self._settings_profile = "sim"
+        self._restore_user_settings()
         self.last_phase = ""
+        self._last_markers_pub_t = 0.0
+        self._last_status_pub_t = 0.0
+        self._last_status_sig = None
+        self._scene_dirty = True
         self.steps_per_frame = 10
         self.geometry = self._scene_geometries()
         self.joints_pub = self.create_publisher(JointState, "joint_states", 10)
@@ -144,6 +163,61 @@ class CupTransferNode(Node):
         self._init_interactive_markers()
         self.create_timer(DT * self.steps_per_frame, self._tick)
         self.get_logger().info(f"DM MuJoCo scene ready. Cup XY {pick}, tray XY {tray} (metres).")
+
+    def _restore_user_settings(self):
+        if not self._settings_file or not self._settings_profile:
+            return
+        saved = load_profile_settings(self._settings_file, self._settings_profile)
+        if not saved:
+            return
+        self._restoring_settings = True
+        try:
+            applied = {}
+            params_to_set = []
+            if "move_step_m" in saved:
+                self.move_step_m = float(saved["move_step_m"])
+                applied["move_step_m"] = self.move_step_m
+                params_to_set.append(Parameter("move_step_m", value=self.move_step_m))
+            if "mouth_safety_distance_m" in saved:
+                self.mouth_safety_dist_m = float(saved["mouth_safety_distance_m"])
+                applied["mouth_safety_distance_m"] = self.mouth_safety_dist_m
+                params_to_set.append(Parameter("mouth_safety_distance_m", value=self.mouth_safety_dist_m))
+            if self.runner is not None:
+                for key in (
+                    "grasp_pitch_deg",
+                    "grasp_radial_offset_m",
+                    "grasp_z_offset_m",
+                    "place_z_offset_m",
+                    "grasp_close_margin_m",
+                    "motion_speed_scale",
+                    "serve_z_offset_m",
+                    "auto_locate_head_before_serve",
+                ):
+                    if key in saved and hasattr(self.runner, key):
+                        setattr(self.runner, key, saved[key])
+                        applied[key] = saved[key]
+                        params_to_set.append(Parameter(key, value=saved[key]))
+                if "motion_speed_scale" in applied:
+                    self.runner.planner.speed_scale = float(self.runner.motion_speed_scale)
+                self.runner._recommend_cache = None
+            if params_to_set:
+                try:
+                    self.set_parameters(params_to_set)
+                except Exception:
+                    pass
+            if applied:
+                summary = ", ".join(f"{k}={v}" for k, v in applied.items())
+                self.get_logger().info(f"Loaded local settings [{self._settings_profile}]: {summary}")
+        finally:
+            self._restoring_settings = False
+
+    def persist_user_settings(self, updates: dict):
+        if self._restoring_settings or not self._settings_file or not self._settings_profile or not updates:
+            return
+        try:
+            save_profile_settings(self._settings_file, self._settings_profile, updates)
+        except Exception as exc:
+            self.get_logger().warning(f"Failed to save local settings: {exc}")
 
     def _scene_busy(self):
         return bool(
@@ -292,15 +366,20 @@ class CupTransferNode(Node):
             return SetParametersResult(successful=True)
         if not all(math.isfinite(v) for v in updates.values()):
             return SetParametersResult(successful=False, reason="坐标或距离参数必须为有限数值")
+        persisted = {}
         if "move_step_m" in updates:
             step = updates["move_step_m"]
             if not 0.03 <= step <= 0.20:
                 return SetParametersResult(successful=False, reason="移动步长须在 3.0~20.0 cm 之间")
+            if abs(step - self.move_step_m) > 1e-9:
+                persisted["move_step_m"] = step
             self.move_step_m = step
         if "mouth_safety_distance_m" in updates:
             dist = updates["mouth_safety_distance_m"]
             if not 0.06 <= dist <= 0.18:
                 return SetParametersResult(successful=False, reason="近脸安全距离须在 6.0~18.0 cm 之间")
+            if abs(dist - self.mouth_safety_dist_m) > 1e-9:
+                persisted["mouth_safety_distance_m"] = dist
             self.mouth_safety_dist_m = dist
         if mouth_keys & updates.keys():
             new_mouth = (
@@ -331,6 +410,9 @@ class CupTransferNode(Node):
                 self._set_scene_positions(new_pick, new_tray, sync_markers=True, sync_params=False)
             except (ValueError, RuntimeError) as exc:
                 return SetParametersResult(successful=False, reason=str(exc))
+        if persisted:
+            self.persist_user_settings(persisted)
+        self._scene_dirty = True
         return SetParametersResult(successful=True)
 
     @staticmethod
@@ -493,6 +575,7 @@ class CupTransferNode(Node):
             mz = max(0.15, min(0.78, float(feedback.pose.position.z)))
             try:
                 self._set_mouth_position((mx, my, mz), sync_markers=False, sync_params=is_drop)
+                self._scene_dirty = True
             except ValueError:
                 pass
             self._sync_interactive_markers(apply=False)
@@ -501,6 +584,7 @@ class CupTransferNode(Node):
             new_target = self._clamp_xy(raw_xy, (CUP_RIM_RADIUS, CUP_RIM_RADIUS), 0.135)
             try:
                 self._set_target_position(new_target, sync_markers=False, sync_params=is_drop)
+                self._scene_dirty = True
             except ValueError:
                 pass
             self._sync_interactive_markers(apply=False)
@@ -519,6 +603,7 @@ class CupTransferNode(Node):
             return
         try:
             self._set_scene_positions(new_pick, new_tray, sync_markers=False, sync_params=is_drop)
+            self._scene_dirty = True
         except (ValueError, RuntimeError):
             pass
         # Keep the 3D handle tightly aligned with the clamped/valid tabletop position.
@@ -1003,7 +1088,11 @@ class CupTransferNode(Node):
         self.joints_pub.publish(joints)
         if self.runner:
             self.runner.publish_planning_state(joints)
-        self.markers_pub.publish(self._markers(stamp, observed))
+        now_mono = time.monotonic()
+        marker_period = 0.05 if self.active else 0.10
+        if self._scene_dirty or (now_mono - self._last_markers_pub_t) >= marker_period:
+            self.markers_pub.publish(self._markers(stamp, observed))
+            self._last_markers_pub_t = now_mono
         holding_at_mouth = bool(
             self.runner
             and self.runner.mouth_context is not None
@@ -1015,20 +1104,29 @@ class CupTransferNode(Node):
             or (self.runner and bool(self.runner.stage))
             or controller not in (None, "IDLE")
         )
+        state_machine = controller if controller in ("SAFETY_FAULT", "SAFETY_HOMING", "OFFLINE") else (
+            "SAFETY_STOPPED" if locked else ("RUNNING" if busy_now else "IDLE"))
         self.arm_status_pub.publish(ArmStatus(
             header=Header(stamp=stamp), mode="hardware" if hardware_mode else "simulation",
             enabled=driver_status.enabled if driver_status is not None else not hardware_mode,
             control_loop_active=driver_status.control_loop_active if driver_status is not None else not hardware_mode,
             error_codes=[phase],
-            state_machine=controller if controller in ("SAFETY_FAULT", "SAFETY_HOMING", "OFFLINE") else (
-                "SAFETY_STOPPED" if locked else ("RUNNING" if busy_now else "IDLE")),
+            state_machine=state_machine,
         ))
         error_reason = ""
         if self.runner and getattr(self.runner, "error_reason", ""):
             error_reason = self.runner.error_reason
         elif self.sim.result and not self.sim.result.startswith("Success:"):
             error_reason = self.sim.result
+        status_sig = (phase, error_reason, holding_at_mouth, locked, busy_now, state_machine)
+        if not self._scene_dirty and status_sig == self._last_status_sig and (now_mono - self._last_status_pub_t) < 0.20:
+            return
+        self._scene_dirty = False
+        self._last_status_sig = status_sig
+        self._last_status_pub_t = now_mono
         status_payload = {
+            "session_id": self.session_id,
+            "hardware_mode": bool(hardware_mode),
             "phase": phase,
             "result": self.sim.result,
             "workflow_message": self.runner.message if self.runner else "",
@@ -1049,12 +1147,15 @@ class CupTransferNode(Node):
             "hardware_stop_available": bool(self.hardware_stop_client and self.hardware_stop_client.service_is_ready()),
         }
         if self.runner is not None:
-            rec_pick = (observed.get("cup") if observed is not None else self.positions[0])
-            rec_tray = (
-                (observed.get("tray") or self.runner.last_tray_xy() or self.positions[1])
-                if observed is not None else self.positions[1]
-            )
-            rec = self.runner.recommend_angle(rec_pick, rec_tray)
+            if busy_now and self.runner._recommend_cache is not None:
+                rec = self.runner._recommend_cache[1]
+            else:
+                rec_pick = (observed.get("cup") if observed is not None else self.positions[0])
+                rec_tray = (
+                    (observed.get("tray") or self.runner.last_tray_xy() or self.positions[1])
+                    if observed is not None else self.positions[1]
+                )
+                rec = self.runner.recommend_angle(rec_pick, rec_tray)
             manual_pitch = float(self.runner.grasp_pitch_deg)
             status_payload.update({
                 "grasp_pitch_mode": "manual" if manual_pitch > 0.0 else "auto",
@@ -1066,6 +1167,7 @@ class CupTransferNode(Node):
                 "grasp_z_offset_m": float(self.runner.grasp_z_offset_m),
                 "place_z_offset_m": float(self.runner.place_z_offset_m),
                 "grasp_radial_offset_m": float(self.runner.grasp_radial_offset_m),
+                "grasp_close_margin_m": float(self.runner.grasp_close_margin_m),
                 "motion_speed_scale": float(self.runner.motion_speed_scale),
                 "ibvs_enabled": self.runner.wrist_ibvs is not None,
                 **(
@@ -1082,7 +1184,7 @@ def main():
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: exiting.set())
     node = None
-    executor = MultiThreadedExecutor(num_threads=3)
+    executor = MultiThreadedExecutor(num_threads=6)
     try:
         node = CupTransferNode()
         executor.add_node(node)
@@ -1091,6 +1193,12 @@ def main():
     except (ExternalShutdownException, KeyboardInterrupt):
         pass
     finally:
+        if node is not None and node.im_server is not None and rclpy.ok():
+            try:
+                node.im_server.clear()
+                node.im_server.applyChanges()
+            except Exception:
+                pass
         if node is not None and node.runner is not None:
             runner = node.runner
             with runner.lock:

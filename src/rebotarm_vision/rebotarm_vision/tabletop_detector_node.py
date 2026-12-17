@@ -1,12 +1,14 @@
 """Live read-only tabletop perception using the global camera."""
 
 import json
+import time
 
 import cv2
 import numpy as np
 import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
+from rclpy.qos import QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import Image
 from std_msgs.msg import String
 
@@ -23,6 +25,7 @@ PREVIEW = "reBot Arm - Tabletop Detection"
 class TabletopDetectorNode(Node):
     def __init__(self):
         super().__init__("tabletop_detector")
+        cv2.setNumThreads(2)
         self.declare_parameter("camera_device", "")
         self.declare_parameter("frame_width", 1920)
         self.declare_parameter("frame_height", 1080)
@@ -84,7 +87,9 @@ class TabletopDetectorNode(Node):
             raise ValueError("rate_hz must be between 1 and 60")
         self.show_preview = self.get_parameter("show_preview").value
         self.publisher = self.create_publisher(String, "tabletop/detections", 10)
-        self.image_pub = self.create_publisher(Image, "tabletop/annotated_image", 1)
+        preview_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+        self.image_pub = self.create_publisher(Image, "tabletop/annotated_image", preview_qos)
+        self._last_preview_pub_t = 0.0
 
         capture = cv2.VideoCapture(source, cv2.CAP_V4L2)
         if not capture.isOpened():
@@ -147,21 +152,26 @@ class TabletopDetectorNode(Node):
                 "reprojection_rms_px": round(est.reprojection_rms_px, 3),
             }
         self.publisher.publish(String(data=json.dumps(payload)))
-        need_image = self.show_preview or self.image_pub.get_subscription_count() > 0
+        now_mono = time.monotonic()
+        want_pub = self.image_pub.get_subscription_count() > 0 and (now_mono - self._last_preview_pub_t) >= 0.10
+        need_image = self.show_preview or want_pub
         if need_image:
             vis = annotate(frame, detections)
             if self.aruco_tracker is not None:
                 vis = draw_aruco_overlay(vis, self.aruco_tracker.last_estimate, locked=aruco_live)
-            if self.image_pub.get_subscription_count() > 0:
+            if want_pub:
                 self._publish_annotated(vis, stamp)
+                self._last_preview_pub_t = now_mono
             if self.show_preview:
                 cv2.imshow(PREVIEW, vis)
 
     def _publish_annotated(self, vis, stamp):
+        # Keep raw BGR8 preview <= 480x270 (~380 KB) so FastDDS delivers it over SHM
+        # instead of fragmenting >512 KB images over UDP loopback and starving /rebotarm/joint_states.
         h, w = vis.shape[:2]
-        if w > 960:
-            scale = 960.0 / w
-            vis = cv2.resize(vis, (960, max(1, round(h * scale))), interpolation=cv2.INTER_AREA)
+        if w > 480:
+            scale = 480.0 / w
+            vis = cv2.resize(vis, (480, max(1, round(h * scale))), interpolation=cv2.INTER_AREA)
             h, w = vis.shape[:2]
         msg = Image()
         msg.header.stamp = stamp

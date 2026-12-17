@@ -8,6 +8,7 @@ import cv2
 import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
+from rclpy.qos import QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import Image
 from std_msgs.msg import String
 from std_srvs.srv import SetBool
@@ -24,6 +25,7 @@ PREVIEW = "reBot Arm - Wrist Camera IBVS + Head 3D"
 class WristDetectorNode(Node):
     def __init__(self):
         super().__init__("wrist_detector")
+        cv2.setNumThreads(2)
         self.declare_parameter("camera_device", "")
         self.declare_parameter("camera_mode", "real")
         self.declare_parameter("frame_width", 640)
@@ -67,7 +69,9 @@ class WristDetectorNode(Node):
 
         self.show_preview = bool(self.get_parameter("show_preview").value)
         self.publisher = self.create_publisher(String, "wrist/detections", 10)
-        self.image_pub = self.create_publisher(Image, "wrist/annotated_image", 1)
+        preview_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+        self.image_pub = self.create_publisher(Image, "wrist/annotated_image", preview_qos)
+        self._last_preview_pub_t = 0.0
         self.create_service(SetBool, "wrist/set_mouth_detection", self._set_mouth_detection)
 
         self.has_depth = False
@@ -187,7 +191,9 @@ class WristDetectorNode(Node):
         }
         self.publisher.publish(String(data=json.dumps(payload)))
 
-        need_image = self.show_preview or self.image_pub.get_subscription_count() > 0
+        now_mono = time.monotonic()
+        want_pub = self.image_pub.get_subscription_count() > 0 and (now_mono - self._last_preview_pub_t) >= 0.10
+        need_image = self.show_preview or want_pub
         if need_image:
             if mouth is not None:
                 # Suppress orange-cup HSV overlay while a human face is tracked (skin hue overlaps orange).
@@ -206,15 +212,23 @@ class WristDetectorNode(Node):
                 has_depth=self.has_depth,
                 mouth_enabled=self.mouth_enabled,
             )
-            if self.image_pub.get_subscription_count() > 0:
+            if want_pub:
+                # Keep raw BGR8 preview <= 400x300 (~360 KB) so FastDDS delivers it over SHM
+                # without UDP fragmentation or RTPS retransmission storms.
+                pub_vis = vis
+                ph, pw = pub_vis.shape[:2]
+                if pw > 400:
+                    scale = 400.0 / pw
+                    pub_vis = cv2.resize(pub_vis, (400, max(1, round(ph * scale))), interpolation=cv2.INTER_AREA)
                 msg = Image()
                 msg.header.stamp = stamp
                 msg.header.frame_id = "wrist_camera"
-                msg.height, msg.width = vis.shape[:2]
+                msg.height, msg.width = pub_vis.shape[:2]
                 msg.encoding = "bgr8"
                 msg.step = msg.width * 3
-                msg.data = vis.tobytes()
+                msg.data = pub_vis.tobytes()
                 self.image_pub.publish(msg)
+                self._last_preview_pub_t = now_mono
             if self.show_preview:
                 cv2.imshow(PREVIEW, vis)
 

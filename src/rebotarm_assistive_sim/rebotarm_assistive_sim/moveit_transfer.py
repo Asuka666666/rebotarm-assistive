@@ -58,6 +58,8 @@ MIN_GRASP_PITCH_DEG = 20.0
 MAX_GRASP_PITCH_DEG = 75.0
 MIN_SIDE_PUSH_CUP_RADIUS_M = 0.270
 SIDE_PUSH_BACKOFF_M = 0.055
+# Hardware 25 deg side-push placement forward compensation (+10 mm) to counter cup-bottom swing & sag.
+HARDWARE_SIDE_PUSH_PLACE_RADIAL_M = 0.010
 CANDIDATE_PITCHES_SIDE_FIRST = (25.0, 35.0, 45.0, 55.0, 65.0, 70.0)
 CANDIDATE_PITCHES_STEEP_FIRST = (45.0, 55.0, 65.0, 70.0, 35.0, 25.0)
 
@@ -90,13 +92,22 @@ def _shift_radial(xy, offset_m):
 
 
 def effective_radial_offset(user_radial_offset_m, pitch_deg, *, auto_compensate=True):
-    """Auto-add +22 mm forward reach at >=45 deg on hardware so the angled fingertip pad center
-    wraps around the cup center instead of closing behind the back wall; keep 25 deg side-push at 0 mm."""
+    """Auto-add +22 mm forward reach at >=45 deg (and +11 mm at 35 deg) on hardware so angled fingertips
+    wrap around the cup center instead of pinching only the back edge; keep 25 deg at 0 mm."""
     pitch = float(pitch_deg)
     auto_off = 0.0
     if auto_compensate and pitch > DEFAULT_RADIAL_PITCH_DEG:
         auto_off = 0.022 * min(1.0, (pitch - DEFAULT_RADIAL_PITCH_DEG) / 20.0)
     return float(user_radial_offset_m) + auto_off
+
+
+def effective_place_radial_offset(user_radial_offset_m, pitch_deg, *, auto_compensate=True, place_compensate=None):
+    """Radial offset at placement: at 25 deg hardware side-push, add +10 mm forward compensation."""
+    base = effective_radial_offset(user_radial_offset_m, pitch_deg, auto_compensate=auto_compensate)
+    use_place_comp = auto_compensate if place_compensate is None else bool(place_compensate)
+    if use_place_comp and float(pitch_deg) <= DEFAULT_RADIAL_PITCH_DEG + 1.0:
+        return base + HARDWARE_SIDE_PUSH_PLACE_RADIAL_M
+    return base
 
 
 def effective_z_offset(base_z_offset_m, radius_m, pitch_deg, radial_offset_m=0.0, *, sag_compensate=True):
@@ -110,7 +121,7 @@ def effective_z_offset(base_z_offset_m, radius_m, pitch_deg, radial_offset_m=0.0
     if base <= 0.0 or not sag_compensate:
         return base
     r = max(0.10, float(radius_m))
-    sag_scale = max(0.50, min(1.08, 0.44 + 0.56 * (r / 0.40) ** 2))
+    sag_scale = max(0.50, min(1.20, 0.44 + 0.56 * (r / 0.40) ** 2))
     z_scaled = base * sag_scale
     pitch_drop = 0.0
     if float(pitch_deg) > DEFAULT_RADIAL_PITCH_DEG:
@@ -153,15 +164,18 @@ def check_radial_pitch_feasible(
     if side_push and r_cup < MIN_SIDE_PUSH_CUP_RADIUS_M:
         return False
     eff_radial = effective_radial_offset(grasp_radial_offset_m, pitch, auto_compensate=auto_radial_compensation)
+    eff_place_radial = effective_place_radial_offset(
+        grasp_radial_offset_m, pitch, auto_compensate=auto_radial_compensation,
+    )
     pick_x, pick_y = _shift_radial(pick_xy, eff_radial)
-    tray_x, tray_y = _shift_radial(tray_xy, eff_radial)
-    r_tray = math.hypot(float(tray_xy[0]), float(tray_xy[1]))
+    tray_x, tray_y = _shift_radial(tray_xy, eff_place_radial)
+    r_tray = math.hypot(tray_x, tray_y)
 
     eff_grasp_z = effective_z_offset(
         grasp_z_offset_m, r_cup, pitch, eff_radial, sag_compensate=auto_radial_compensation,
     )
     eff_place_z = effective_z_offset(
-        place_z_offset_m, r_tray, pitch, eff_radial, sag_compensate=auto_radial_compensation,
+        place_z_offset_m, r_tray, pitch, eff_place_radial, sag_compensate=auto_radial_compensation,
     )
     pick_base_z = TRAY_FLOOR if pick_on_tray else 0.0
     place_base_z = TRAY_FLOOR if place_on_tray else 0.0
@@ -918,18 +932,22 @@ class MoveItTransfer:
         eff_radial = effective_radial_offset(
             grasp_radial_offset_m, pitch_deg, auto_compensate=radial_auto,
         )
+        eff_place_radial = effective_place_radial_offset(
+            grasp_radial_offset_m, pitch_deg, auto_compensate=radial_auto,
+            place_compensate=auto_radial_compensation,
+        )
         pick_tcp_xy = _shift_radial(sim.pick, eff_radial)
         default_place = getattr(sim, "target", sim.tray)
         tray_center_xy = tuple(float(v) for v in (default_place if place_center_xy is None else place_center_xy))
-        place_tcp_xy = _shift_radial(tray_center_xy, eff_radial)
+        place_tcp_xy = _shift_radial(tray_center_xy, eff_place_radial)
 
         r_cup = math.hypot(float(sim.pick[0]), float(sim.pick[1]))
-        r_tray = math.hypot(tray_center_xy[0], tray_center_xy[1])
+        r_tray = math.hypot(place_tcp_xy[0], place_tcp_xy[1])
         eff_grasp_z_off = effective_z_offset(
             grasp_z_offset_m, r_cup, pitch_deg, eff_radial, sag_compensate=auto_radial_compensation,
         )
         eff_place_z_off = effective_z_offset(
-            raw_place_z, r_tray, pitch_deg, eff_radial, sag_compensate=auto_radial_compensation,
+            raw_place_z, r_tray, pitch_deg, eff_place_radial, sag_compensate=auto_radial_compensation,
         )
         grasp_z = GRASP_HEIGHT + pick_base_z + eff_grasp_z_off
         place_z = GRASP_HEIGHT + place_base_z + 0.008 + eff_place_z_off
@@ -1254,20 +1272,34 @@ class MoveItTransfer:
         eff_radial = effective_radial_offset(
             grasp_radial_offset_m, pitch_deg, auto_compensate=auto_radial_comp,
         )
-        place_tcp_xy = _shift_radial(return_xy, eff_radial)
-        r_ret = math.hypot(return_xy[0], return_xy[1])
-        eff_place_z_off = effective_z_offset(
-            place_z_offset_m, r_ret, pitch_deg, eff_radial, sag_compensate=auto_radial_comp,
+        eff_place_radial = effective_place_radial_offset(
+            grasp_radial_offset_m, pitch_deg, auto_compensate=auto_radial_comp,
         )
         place_base_z = TRAY_FLOOR if return_on_tray else 0.0
-        place_z = GRASP_HEIGHT + place_base_z + 0.008 + eff_place_z_off
-        if not auto_radial_comp:
-            place_z = max(place_z, place_base_z + (grasp_z - pick_base_z) + 0.006)
-        _, place_high_z = _high_heights(grasp_z, place_z)
 
-        place_yaw, place_ori = _radial_orientation(place_tcp_xy, pitch_deg)
-        place = np.array((*place_tcp_xy, place_z))
-        place_high = np.array((*place_tcp_xy, place_high_z))
+        def _build_return_target(radial_off):
+            xy = _shift_radial(return_xy, radial_off)
+            r_cur = math.hypot(xy[0], xy[1])
+            z_off = effective_z_offset(
+                place_z_offset_m, r_cur, pitch_deg, radial_off, sag_compensate=auto_radial_comp,
+            )
+            pz = GRASP_HEIGHT + place_base_z + 0.008 + z_off
+            if not auto_radial_comp:
+                pz = max(pz, place_base_z + (grasp_z - pick_base_z) + 0.006)
+            _, phz = _high_heights(grasp_z, pz)
+            pyaw, pori = _radial_orientation(xy, pitch_deg)
+            return pyaw, pori, np.array((*xy, pz)), np.array((*xy, phz))
+
+        place_yaw, place_ori, place, place_high = _build_return_target(eff_place_radial)
+        if abs(eff_place_radial - eff_radial) > 1e-6:
+            # Never let the +10 mm hardware placement shift make retract-from-mouth unreachable
+            # when the cup originally sat near the outer reach boundary.
+            try:
+                probe_seed = np.array([place_yaw, -0.85, -1.0, 0.35, 0.0, 0.0])
+                q_ph = sim._solve(place_high, place_ori, probe_seed, data, limits)
+                sim._solve(place, place_ori, q_ph, data, limits)
+            except ValueError:
+                place_yaw, place_ori, place, place_high = _build_return_target(eff_radial)
 
         def at(name, first, last, ori, jaw, minimum_time, subdivisions, seed, *, near_face=False):
             targets = []

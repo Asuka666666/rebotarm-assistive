@@ -3,6 +3,7 @@
 #include <functional>
 #include <memory>
 #include <vector>
+#include <QAbstractSpinBox>
 #include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
@@ -25,6 +26,9 @@
 #include <QVBoxLayout>
 #include <rviz_common/panel.hpp>
 #include <rviz_common/config.hpp>
+#include <rviz_common/display.hpp>
+#include <rviz_common/display_context.hpp>
+#include <rviz_common/display_group.hpp>
 #include <pluginlib/class_list_macros.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <rcl_interfaces/srv/set_parameters.hpp>
@@ -33,6 +37,19 @@
 #include <rebotarm_msgs/msg/arm_status.hpp>
 
 namespace rebotarm_rviz_panel {
+class NoWheelFilter : public QObject {
+public:
+  using QObject::QObject;
+protected:
+  bool eventFilter(QObject *, QEvent *event) override {
+    if (event->type() == QEvent::Wheel) {
+      event->ignore();
+      return true;
+    }
+    return false;
+  }
+};
+
 class SafetyPanel : public rviz_common::Panel {
 public:
   explicit SafetyPanel(QWidget *parent = nullptr) : Panel(parent) {
@@ -64,7 +81,7 @@ public:
     layout->addWidget(namespace_);
     stop_ = new QPushButton(QString::fromUtf8("软件急停 / 中断复位"));
     stop_->setMinimumHeight(52);
-    stop_->setStyleSheet("background:#b71c1c;color:white;font-size:18px;font-weight:bold;");
+    stop_->setStyleSheet(colored_btn_style("#b71c1c", "font-size:18px;"));
     home_ = new QPushButton(QString::fromUtf8("停止并缓慢复位"));
     home_->setMinimumHeight(48);
     run_ = new QPushButton(QString::fromUtf8("一键夹杯到托盘"));
@@ -99,7 +116,7 @@ public:
     mode_layout->setContentsMargins(0, 0, 0, 0);
     connect_hw_ = new QPushButton(QString::fromUtf8("连接真机"));
     connect_hw_->setMinimumHeight(32);
-    connect_hw_->setStyleSheet("background:#2e7d32;color:white;font-weight:bold;");
+    connect_hw_->setStyleSheet(colored_btn_style("#2e7d32"));
     switch_sim_ = new QPushButton(QString::fromUtf8("切回仿真"));
     switch_sim_->setMinimumHeight(32);
     connect_hw_->setEnabled(false);
@@ -154,6 +171,14 @@ public:
     place_z_spin_->setDecimals(1);
     place_z_spin_->setSuffix(QString::fromUtf8(" mm"));
     place_z_spin_->setValue(0.0);
+    grasp_close_spin_ = new QDoubleSpinBox(grasp_box_);
+    grasp_close_spin_->setMinimumHeight(24);
+    grasp_close_spin_->setRange(0.0, 25.0);
+    grasp_close_spin_->setSingleStep(1.0);
+    grasp_close_spin_->setDecimals(1);
+    grasp_close_spin_->setSuffix(QString::fromUtf8(" mm"));
+    grasp_close_spin_->setToolTip(QString::fromUtf8("夹杯时夹爪闭合余量（每侧指垫）：越大夹得越紧越拢，越小越轻柔防压扁软杯（真机默认 9.0 mm）"));
+    grasp_close_spin_->setValue(9.0);
     speed_spin_ = new QDoubleSpinBox(grasp_box_);
     speed_spin_->setMinimumHeight(24);
     speed_spin_->setRange(50.0, 250.0);
@@ -167,6 +192,7 @@ public:
     grasp_form->addRow(QString::fromUtf8("抓杯前后偏移"), grasp_radial_spin_);
     grasp_form->addRow(QString::fromUtf8("抓杯 Z 偏移"), grasp_z_spin_);
     grasp_form->addRow(QString::fromUtf8("放杯 Z 偏移"), place_z_spin_);
+    grasp_form->addRow(QString::fromUtf8("夹爪闭合度"), grasp_close_spin_);
     grasp_form->addRow(QString::fromUtf8("运动速度"), speed_spin_);
     grasp_layout->addLayout(grasp_form);
     strategy_hint_ = new QLabel(QString::fromUtf8("策略：≤35° 水平侧推，>35° 斜上垂直下插"));
@@ -261,7 +287,7 @@ public:
     move_outer->addLayout(tgt_grid);
     move_target_ = new QPushButton(QString::fromUtf8("将杯子移至绿点目标"));
     move_target_->setMinimumHeight(30);
-    move_target_->setStyleSheet("background:#1b7f4b;color:white;font-weight:bold;");
+    move_target_->setStyleSheet(colored_btn_style("#1b7f4b"));
     move_target_->setEnabled(false);
     move_outer->addWidget(move_target_);
     move_box_->hide();
@@ -279,7 +305,7 @@ public:
     head_row->setSpacing(4);
     locate_head_ = new QPushButton(QString::fromUtf8("腕部识别头部"));
     locate_head_->setMinimumHeight(28);
-    locate_head_->setStyleSheet("background:#00695c;color:white;font-weight:bold;");
+    locate_head_->setStyleSheet(colored_btn_style("#00695c"));
     locate_head_->setToolTip(QString::fromUtf8("抬臂至正面观测位，使用腕部 RealSense D435i 深度相机锁定嘴部 3D 坐标并同步 RViz 假人"));
     locate_head_->setEnabled(false);
     auto_locate_head_ = new QCheckBox(QString::fromUtf8("送杯前自动识别"));
@@ -310,7 +336,7 @@ public:
     mouth_btns->setSpacing(4);
     serve_mouth_ = new QPushButton(QString::fromUtf8("送杯到嘴边"));
     serve_mouth_->setMinimumHeight(32);
-    serve_mouth_->setStyleSheet("background:#1565c0;color:white;font-weight:bold;");
+    serve_mouth_->setStyleSheet(colored_btn_style("#1565c0"));
     serve_mouth_->setEnabled(false);
     retract_mouth_ = new QPushButton(QString::fromUtf8("安全缩回"));
     retract_mouth_->setMinimumHeight(32);
@@ -332,7 +358,7 @@ public:
     voice_btns->setSpacing(4);
     voice_listen_ = new QPushButton(QString::fromUtf8("按一下说话"));
     voice_listen_->setMinimumHeight(30);
-    voice_listen_->setStyleSheet("background:#6a1b9a;color:white;font-weight:bold;");
+    voice_listen_->setStyleSheet(colored_btn_style("#6a1b9a"));
     voice_listen_->setEnabled(false);
     voice_cont_ = new QPushButton(QString::fromUtf8("持续免手监听"));
     voice_cont_->setMinimumHeight(30);
@@ -387,7 +413,7 @@ public:
     scan_ctrl->setSpacing(4);
     scan_toggle_ = new QPushButton(QString::fromUtf8("开启单开关扫描"));
     scan_toggle_->setMinimumHeight(30);
-    scan_toggle_->setStyleSheet("background:#e65100;color:white;font-weight:bold;");
+    scan_toggle_->setStyleSheet(colored_btn_style("#e65100"));
     scan_slower_ = new QPushButton(QString::fromUtf8("慢"));
     scan_slower_->setFixedSize(34, 30);
     scan_slower_->setToolTip(QString::fromUtf8("放慢扫描速度 (+0.3 秒)"));
@@ -459,6 +485,17 @@ public:
     for (auto *btn : content->findChildren<QPushButton *>()) {
       btn->setFocusPolicy(Qt::NoFocus);
     }
+    // Disable mouse-wheel edits on all spinboxes and combo boxes so scrolling the
+    // panel with the wheel never accidentally alters coordinates, offsets, or modes.
+    auto *no_wheel = new NoWheelFilter(content);
+    for (auto *sp : content->findChildren<QAbstractSpinBox *>()) {
+      sp->setFocusPolicy(Qt::StrongFocus);
+      sp->installEventFilter(no_wheel);
+    }
+    for (auto *cb : content->findChildren<QComboBox *>()) {
+      cb->setFocusPolicy(Qt::StrongFocus);
+      cb->installEventFilter(no_wheel);
+    }
     node_ = std::make_shared<rclcpp::Node>("rebotarm_rviz_safety", rclcpp::NodeOptions().use_global_arguments(false));
     executor_.add_node(node_);
     connect(namespace_, &QLineEdit::editingFinished, this, [this]() {
@@ -488,6 +525,9 @@ public:
       apply_grasp_params();
     });
     connect(place_z_spin_, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double) {
+      apply_grasp_params();
+    });
+    connect(grasp_close_spin_, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double) {
       apply_grasp_params();
     });
     connect(speed_spin_, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double) {
@@ -622,7 +662,11 @@ public:
       executor_.spin_some(std::chrono::milliseconds(2));
       stop_->setEnabled(stop_client_ && stop_client_->service_is_ready());
       home_->setEnabled(home_client_ && home_client_->service_is_ready());
-      const bool fresh = std::chrono::steady_clock::now() - last_state_ <= std::chrono::seconds(2);
+      const auto now = std::chrono::steady_clock::now();
+      if (mode_switching_ && now > mode_switch_deadline_) {
+        mode_switching_ = false;
+      }
+      const bool fresh = !mode_switching_ && (now - last_state_ <= std::chrono::seconds(2));
       const bool idle = fresh && idle_ && !pending_;
       const bool can_move = idle && (!hardware_ || (enabled_ && control_active_));
       const bool can_table_task = can_move && !holding_at_mouth_;
@@ -632,6 +676,7 @@ public:
       grasp_radial_spin_->setEnabled(editable);
       grasp_z_spin_->setEnabled(editable);
       place_z_spin_->setEnabled(editable);
+      grasp_close_spin_->setEnabled(editable);
       speed_spin_->setEnabled(editable);
       const bool show_scene = stop_only_ && scene_editable_ && !hardware_;
       scene_box_->setVisible(show_scene);
@@ -658,29 +703,23 @@ public:
       auto_locate_head_->setEnabled(editable && !holding_at_mouth_);
       serve_mouth_->setEnabled(can_table_task && serve_mouth_client_ && serve_mouth_client_->service_is_ready());
       retract_mouth_->setEnabled(can_move && retract_mouth_client_ && retract_mouth_client_->service_is_ready());
-      retract_mouth_->setStyleSheet(holding_at_mouth_
-        ? "background:#e65100;color:white;font-weight:bold;" : "");
+      set_style_if_changed(retract_mouth_, holding_at_mouth_ ? colored_btn_style("#e65100") : QString());
       const bool voice_listen_ready = voice_listen_client_ && voice_listen_client_->service_is_ready();
       const bool voice_cont_ready = voice_cont_client_ && voice_cont_client_->service_is_ready();
       if (stop_only_) voice_box_->setVisible(voice_listen_ready || voice_cont_ready);
       voice_listen_->setEnabled(!pending_ && voice_model_ready_ && !voice_continuous_ && voice_listen_ready);
       voice_cont_->setEnabled(!pending_ && voice_model_ready_ && voice_cont_ready);
       voice_cont_->setText(voice_continuous_ ? QString::fromUtf8("停止持续监听") : QString::fromUtf8("持续免手监听"));
-      voice_cont_->setStyleSheet(voice_continuous_
-        ? "background:#2e7d32;color:white;font-weight:bold;" : "");
+      set_style_if_changed(voice_cont_, voice_continuous_ ? colored_btn_style("#2e7d32") : QString());
       const bool vg_ready = vision_gesture_client_ && vision_gesture_client_->service_is_ready();
       const bool vf_ready = vision_face_client_ && vision_face_client_->service_is_ready();
       if (stop_only_) vision_box_->setVisible(vg_ready || vf_ready);
       vision_gesture_->setEnabled(!pending_ && vg_ready);
       vision_face_->setEnabled(!pending_ && vf_ready);
       vision_gesture_->setText(vision_gesture_on_ ? QString::fromUtf8("关闭手势控制") : QString::fromUtf8("开启手势控制"));
-      vision_gesture_->setStyleSheet(vision_gesture_on_
-        ? "background:#2e7d32;color:white;font-weight:bold;"
-        : "background:#00695c;color:white;font-weight:bold;");
+      set_style_if_changed(vision_gesture_, colored_btn_style(vision_gesture_on_ ? "#2e7d32" : "#00695c"));
       vision_face_->setText(vision_face_on_ ? QString::fromUtf8("关闭面部控制") : QString::fromUtf8("开启面部控制"));
-      vision_face_->setStyleSheet(vision_face_on_
-        ? "background:#2e7d32;color:white;font-weight:bold;"
-        : "background:#1565c0;color:white;font-weight:bold;");
+      set_style_if_changed(vision_face_, colored_btn_style(vision_face_on_ ? "#2e7d32" : "#1565c0"));
       run_->setEnabled(can_table_task && run_client_ && run_client_->service_is_ready());
       return_->setEnabled(can_move && return_client_ && return_client_->service_is_ready());
       enable_->setEnabled(idle && hardware_ && !enabled_ && enable_client_ && enable_client_->service_is_ready());
@@ -692,15 +731,20 @@ public:
       if (stop_only_) mode_controls_->setVisible(mode_mgr_ready);
       const bool selected_dual = hw_camera_mode_->currentData().toString() == "dual";
       const bool selected_hw_ready = selected_dual ? dual_ready : overhead_ready;
-      hw_camera_mode_->setEnabled(!pending_ && mode_mgr_ready);
+      hw_camera_mode_->setEnabled(!pending_ && !mode_switching_ && mode_mgr_ready);
       connect_hw_->setText(hardware_ ? QString::fromUtf8("应用相机模式") : QString::fromUtf8("连接真机"));
-      connect_hw_->setEnabled(!pending_ && selected_hw_ready);
-      switch_sim_->setEnabled(!pending_ && hardware_ && sim_ready);
-      release_->setEnabled(fresh && releasable_ && !pending_ && release_client_ && release_client_->service_is_ready());
+      connect_hw_->setEnabled(!pending_ && !mode_switching_ && selected_hw_ready);
+      switch_sim_->setEnabled(!pending_ && !mode_switching_ && hardware_ && sim_ready);
+      const bool can_release = fresh && releasable_ && !pending_ && release_client_ && release_client_->service_is_ready();
+      release_->setEnabled(can_release);
+      set_style_if_changed(release_, can_release ? colored_btn_style("#e65100") : QString());
+      refresh_error_banner(fresh);
       if (stop_only_) {
         update_scan_ui(fresh);
       }
-      if (std::chrono::steady_clock::now() - last_state_ > std::chrono::seconds(2)) {
+      if (mode_switching_) {
+        state_->setText(mode_switch_text_);
+      } else if (now - last_state_ > std::chrono::seconds(2)) {
         state_->setText(QString::fromUtf8("控制器状态不可用或已过期"));
       }
       if (pending_ && std::chrono::steady_clock::now() > deadline_) {
@@ -722,6 +766,7 @@ public:
     QObject::disconnect(grasp_radial_spin_, nullptr, this, nullptr);
     QObject::disconnect(grasp_z_spin_, nullptr, this, nullptr);
     QObject::disconnect(place_z_spin_, nullptr, this, nullptr);
+    QObject::disconnect(grasp_close_spin_, nullptr, this, nullptr);
     QObject::disconnect(speed_spin_, nullptr, this, nullptr);
     QObject::disconnect(cup_x_spin_, nullptr, this, nullptr);
     QObject::disconnect(cup_y_spin_, nullptr, this, nullptr);
@@ -797,6 +842,40 @@ private:
   using SetParameters = rcl_interfaces::srv::SetParameters;
   using ParamClient = rclcpp::Client<SetParameters>;
 
+  static QString colored_btn_style(const char *bg, const char *extra = "") {
+    return QString::fromUtf8(
+      "QPushButton{background:%1;color:white;font-weight:bold;%2}"
+      "QPushButton:disabled{background:#bdbdbd;color:#eeeeee;}")
+      .arg(QString::fromLatin1(bg), QString::fromLatin1(extra));
+  }
+
+  static void set_style_if_changed(QWidget *widget, const QString &css) {
+    if (widget && widget->styleSheet() != css) {
+      widget->setStyleSheet(css);
+    }
+  }
+
+  void refresh_error_banner(bool fresh) {
+    QString text;
+    if (local_error_ && !local_error_text_.isEmpty()) {
+      text = local_error_text_;
+    } else if (!backend_error_reason_.isEmpty()) {
+      text = QString::fromUtf8("出错原因：") + backend_error_reason_;
+      if (stop_only_ && fresh && releasable_) {
+        text += QString::fromUtf8("\n⚠ 已自动进入软件锁止，确认安全后请下滑点击「解除软件锁止」恢复操作");
+      }
+    } else if (stop_only_ && fresh && releasable_) {
+      text = QString::fromUtf8("⚠ 已触发软件急停锁止，确认安全后请下滑点击「解除软件锁止」恢复操作");
+    }
+    if (!text.isEmpty()) {
+      if (error_box_->text() != text) error_box_->setText(text);
+      if (!error_box_->isVisible()) error_box_->show();
+    } else if (error_box_->isVisible() || !error_box_->text().isEmpty()) {
+      error_box_->clear();
+      error_box_->hide();
+    }
+  }
+
   enum class ScanContext { Offline, Moving, Locked, HoldingAtMouth, Idle };
 
   struct ScanItem {
@@ -813,14 +892,14 @@ private:
       if (qApp) qApp->installEventFilter(this);
       scan_timer_->start(scan_interval_ms_);
       scan_toggle_->setText(QString::fromUtf8("关闭单开关扫描"));
-      scan_toggle_->setStyleSheet("background:#2e7d32;color:white;font-weight:bold;");
+      scan_toggle_->setStyleSheet(colored_btn_style("#2e7d32"));
       result_->setText(QString::fromUtf8("单开关扫描已开启：按空格键触发当前高亮项（运动中按空格立即急停）"));
     } else {
       if (qApp) qApp->removeEventFilter(this);
       scan_timer_->stop();
       scan_items_widget_->hide();
       scan_toggle_->setText(QString::fromUtf8("开启单开关扫描"));
-      scan_toggle_->setStyleSheet("background:#e65100;color:white;font-weight:bold;");
+      scan_toggle_->setStyleSheet(colored_btn_style("#e65100"));
       scan_banner_->setText(QString::fromUtf8(
         "开启后自动轮流高亮选项，按「空格键」触发当前高亮项（运动中按空格立即急停）"));
       scan_banner_->setStyleSheet(
@@ -1030,6 +1109,7 @@ private:
     add_double("grasp_radial_offset_m", grasp_radial_spin_->value() / 1000.0);
     add_double("grasp_z_offset_m", grasp_z_spin_->value() / 1000.0);
     add_double("place_z_offset_m", place_z_spin_->value() / 1000.0);
+    add_double("grasp_close_margin_m", grasp_close_spin_->value() / 1000.0);
     add_double("motion_speed_scale", speed_spin_->value() / 100.0);
     return req;
   }
@@ -1049,8 +1129,8 @@ private:
               const QString reason = QString::fromStdString(r.reason);
               result_->setText(QString::fromUtf8("参数设置失败：") + reason);
               local_error_ = true;
-              error_box_->setText(QString::fromUtf8("出错原因：参数设置失败 - ") + reason);
-              error_box_->show();
+              local_error_text_ = QString::fromUtf8("出错原因：参数设置失败 - ") + reason;
+              refresh_error_banner(false);
               return;
             }
           }
@@ -1255,10 +1335,107 @@ private:
     vision_status_label_->setText(line);
   }
 
+  void sync_rviz_displays(bool hardware_mode, bool force_reset_scene) {
+    auto *ctx = getDisplayContext();
+    if (!ctx) return;
+    auto *root = ctx->getRootDisplayGroup();
+    if (!root) return;
+    std::function<void(rviz_common::DisplayGroup *)> walk = [&](rviz_common::DisplayGroup *group) {
+      if (!group) return;
+      for (int i = 0; i < group->numDisplays(); ++i) {
+        if (auto *sub = group->getGroupAt(i)) {
+          walk(sub);
+          continue;
+        }
+        auto *disp = group->getDisplayAt(i);
+        if (!disp) continue;
+        const QString name = disp->getName();
+        const QString cls = disp->getClassId();
+        if (cls == "rviz_default_plugins/RobotModel" && name.contains("Real arm")) {
+          if (hardware_mode) {
+            if (disp->isEnabled()) {
+              disp->reset();
+            } else {
+              disp->setEnabled(true);
+            }
+          } else {
+            disp->reset();
+            disp->setEnabled(false);
+          }
+        } else if (force_reset_scene &&
+                   (cls == "rviz_default_plugins/InteractiveMarkers" ||
+                    cls == "rviz_default_plugins/MarkerArray")) {
+          if (disp->isEnabled()) {
+            disp->reset();
+          }
+        }
+      }
+    };
+    walk(root);
+  }
+
+  void handle_mode_state_json(const std::string &payload) {
+    const auto doc = QJsonDocument::fromJson(QByteArray::fromStdString(payload));
+    if (!doc.isObject()) return;
+    const auto obj = doc.object();
+    const bool switching = obj.value("switching").toBool(false);
+    const QString msg = obj.value("message").toString().trimmed();
+    if (switching) {
+      mode_switching_ = true;
+      mode_switch_text_ = msg.isEmpty() ? QString::fromUtf8("正在切换运行模式，请稍候…") : msg;
+      mode_switch_deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(25);
+      params_synced_ = false;
+      has_recommended_ = false;
+      scene_editable_ = false;
+      holding_at_mouth_ = false;
+      voice_model_ready_ = false;
+      voice_continuous_ = false;
+      vision_gesture_on_ = false;
+      vision_face_on_ = false;
+      local_error_ = false;
+      local_error_text_.clear();
+      backend_error_reason_.clear();
+      error_box_->clear();
+      error_box_->hide();
+      state_->setText(mode_switch_text_);
+    } else if (mode_switching_) {
+      const auto cap = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+      if (cap < mode_switch_deadline_) mode_switch_deadline_ = cap;
+    }
+  }
+
   void handle_status_json(const std::string &payload) {
     const auto doc = QJsonDocument::fromJson(QByteArray::fromStdString(payload));
     if (!doc.isObject()) return;
     const auto obj = doc.object();
+    const QString session_id = obj.value("session_id").toString();
+    const bool has_hw_flag = obj.contains("hardware_mode");
+    const bool hw_flag = has_hw_flag ? obj.value("hardware_mode").toBool(false) : hardware_;
+    if (!session_id.isEmpty() && session_id != last_session_id_) {
+      const bool is_restart = !last_session_id_.isEmpty();
+      last_session_id_ = session_id;
+      if (has_hw_flag) {
+        hardware_ = stop_only_ && hw_flag;
+        power_controls_->setVisible(hardware_);
+      }
+      if (is_restart || mode_switching_) {
+        mode_switching_ = false;
+        params_synced_ = false;
+        has_recommended_ = false;
+        local_error_ = false;
+        local_error_text_.clear();
+        backend_error_reason_.clear();
+        error_box_->clear();
+        error_box_->hide();
+        result_->setText(hardware_
+          ? QString::fromUtf8("已在当前窗口切换至真机模式")
+          : QString::fromUtf8("已在当前窗口切换至仿真模式"));
+        sync_rviz_displays(hardware_, true);
+      } else {
+        sync_rviz_displays(hardware_, false);
+      }
+    }
+    if (mode_switching_) return;
     if (obj.contains("scene_editable")) {
       scene_editable_ = obj.value("scene_editable").toBool();
     }
@@ -1363,14 +1540,9 @@ private:
         head_track_status_->setText(QString::fromUtf8("头部定位：手动/假人坐标（双相机真机支持腕部 3D 识别）"));
       }
     }
-    const QString error_reason = obj.value("error_reason").toString().trimmed();
-    if (!error_reason.isEmpty()) {
-      error_box_->setText(QString::fromUtf8("出错原因：") + error_reason);
-      error_box_->show();
-    } else if (!local_error_) {
-      error_box_->clear();
-      error_box_->hide();
-    }
+    backend_error_reason_ = obj.value("error_reason").toString().trimmed();
+    const bool fresh = !mode_switching_ && (std::chrono::steady_clock::now() - last_state_ <= std::chrono::seconds(2));
+    refresh_error_banner(fresh);
 
     if (!obj.contains("recommended_reason") && !obj.contains("grasp_pitch_mode")) return;
 
@@ -1388,7 +1560,7 @@ private:
     }
 
     if (!params_synced_) {
-      const QSignalBlocker b1(pitch_mode_), b2(pitch_spin_), b3(grasp_z_spin_), b4(place_z_spin_), b5(grasp_radial_spin_), b6(speed_spin_);
+      const QSignalBlocker b1(pitch_mode_), b2(pitch_spin_), b3(grasp_z_spin_), b4(place_z_spin_), b5(grasp_radial_spin_), b6(speed_spin_), b7(grasp_close_spin_);
       const bool manual = obj.value("grasp_pitch_mode").toString() == "manual";
       pitch_mode_->setCurrentIndex(manual ? 1 : 0);
       if (manual && obj.value("grasp_pitch_deg").isDouble()) {
@@ -1404,6 +1576,9 @@ private:
       }
       if (obj.value("place_z_offset_m").isDouble()) {
         place_z_spin_->setValue(std::round(obj.value("place_z_offset_m").toDouble() * 10000.0) / 10.0);
+      }
+      if (obj.value("grasp_close_margin_m").isDouble()) {
+        grasp_close_spin_->setValue(std::round(obj.value("grasp_close_margin_m").toDouble() * 10000.0) / 10.0);
       }
       if (obj.value("motion_speed_scale").isDouble()) {
         speed_spin_->setValue(std::round(obj.value("motion_speed_scale").toDouble() * 100.0));
@@ -1457,12 +1632,16 @@ private:
       auto vision_sub = stop_only_ ? node_->create_subscription<std_msgs::msg::String>(
         prefix + "/vision/state", rclcpp::QoS(1).reliable().transient_local(),
         [this](std_msgs::msg::String::ConstSharedPtr msg) { handle_vision_json(msg->data); }) : nullptr;
+      auto mode_state_sub = stop_only_ ? node_->create_subscription<std_msgs::msg::String>(
+        prefix + "/mode_state", rclcpp::QoS(1).reliable().transient_local(),
+        [this](std_msgs::msg::String::ConstSharedPtr msg) { handle_mode_state_json(msg->data); }) : nullptr;
       auto status_sub = stop_only_ ? node_->create_subscription<std_msgs::msg::String>(
         prefix + "/status", rclcpp::QoS(1).reliable().transient_local(),
         [this](std_msgs::msg::String::ConstSharedPtr msg) { handle_status_json(msg->data); }) : nullptr;
       auto subscription = node_->create_subscription<rebotarm_msgs::msg::ArmStatus>(
         prefix + "/arm_status", rclcpp::QoS(1).reliable().transient_local(),
         [this](rebotarm_msgs::msg::ArmStatus::ConstSharedPtr msg) {
+          if (mode_switching_) return;
           last_state_ = std::chrono::steady_clock::now();
           idle_ = msg->state_machine == "IDLE";
           releasable_ = msg->state_machine == "SAFETY_STOPPED" && msg->enabled && msg->control_loop_active;
@@ -1506,6 +1685,7 @@ private:
       set_params_client_ = set_params_client;
       voice_sub_ = voice_sub;
       vision_sub_ = vision_sub;
+      mode_state_sub_ = mode_state_sub;
       status_sub_ = status_sub;
       subscription_ = subscription;
       bound_namespace_ = ns;
@@ -1525,6 +1705,11 @@ private:
       params_synced_ = false;
       has_recommended_ = false;
       local_error_ = false;
+      local_error_text_.clear();
+      backend_error_reason_.clear();
+      mode_switching_ = false;
+      mode_switch_text_.clear();
+      last_session_id_.clear();
       error_box_->clear();
       error_box_->hide();
       power_controls_->hide();
@@ -1542,8 +1727,8 @@ private:
     }
     if (pending_) pending_client_->remove_pending_request(pending_id_);
     local_error_ = false;
-    error_box_->clear();
-    error_box_->hide();
+    local_error_text_.clear();
+    refresh_error_banner(false);
     result_->setText(QString::fromUtf8("请求已发送，等待控制器确认…"));
     pending_client_ = client;
     pending_ = true;
@@ -1557,15 +1742,15 @@ private:
           result_->setText((response->success ? QString::fromUtf8("已受理：") : QString::fromUtf8("失败：")) + msg);
           if (!response->success && stop_only_) {
             local_error_ = true;
-            error_box_->setText(QString::fromUtf8("出错原因：") + msg);
-            error_box_->show();
+            local_error_text_ = QString::fromUtf8("出错原因：") + msg;
+            refresh_error_banner(false);
           }
         } catch (const std::exception &e) {
           result_->setText(e.what());
           if (stop_only_) {
             local_error_ = true;
-            error_box_->setText(QString::fromUtf8("出错原因：") + e.what());
-            error_box_->show();
+            local_error_text_ = QString::fromUtf8("出错原因：") + e.what();
+            refresh_error_banner(false);
           }
         }
       });
@@ -1581,7 +1766,7 @@ private:
   QWidget *power_controls_, *scan_items_widget_;
   QGroupBox *grasp_box_, *mode_controls_, *scene_box_, *move_box_, *mouth_box_, *voice_box_, *vision_box_, *scan_box_;
   QComboBox *pitch_mode_, *hw_camera_mode_;
-  QDoubleSpinBox *pitch_spin_, *grasp_radial_spin_, *grasp_z_spin_, *place_z_spin_, *speed_spin_;
+  QDoubleSpinBox *pitch_spin_, *grasp_radial_spin_, *grasp_z_spin_, *place_z_spin_, *grasp_close_spin_, *speed_spin_;
   QDoubleSpinBox *cup_x_spin_, *cup_y_spin_, *tray_x_spin_, *tray_y_spin_;
   QDoubleSpinBox *move_step_spin_, *target_x_spin_, *target_y_spin_;
   QDoubleSpinBox *mouth_x_spin_, *mouth_y_spin_, *mouth_z_spin_, *mouth_dist_spin_;
@@ -1599,7 +1784,7 @@ private:
   Client::SharedPtr vision_gesture_client_, vision_face_client_;
   ParamClient::SharedPtr set_params_client_;
   rclcpp::Subscription<rebotarm_msgs::msg::ArmStatus>::SharedPtr subscription_;
-  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr status_sub_, voice_sub_, vision_sub_;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr status_sub_, mode_state_sub_, voice_sub_, vision_sub_;
   bool pending_ = false;
   bool releasable_ = false;
   bool idle_ = false;
@@ -1622,9 +1807,14 @@ private:
   bool params_synced_ = false;
   bool has_recommended_ = false;
   bool local_error_ = false;
+  QString local_error_text_;
+  QString backend_error_reason_;
+  bool mode_switching_ = false;
+  QString mode_switch_text_;
+  QString last_session_id_;
   double recommended_pitch_ = 25.0;
   int64_t pending_id_ = 0;
-  std::chrono::steady_clock::time_point last_state_{}, deadline_{};
+  std::chrono::steady_clock::time_point last_state_{}, deadline_{}, mode_switch_deadline_{};
 };
 }
 PLUGINLIB_EXPORT_CLASS(rebotarm_rviz_panel::SafetyPanel, rviz_common::Panel)

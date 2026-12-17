@@ -103,6 +103,10 @@ def generate_launch_description():
         DeclareLaunchArgument("start_face_enabled", default_value="false",
                               description="Enable facial action recognition immediately at launch"),
         DeclareLaunchArgument("tray_rim_height_m", default_value="0.020"),
+        DeclareLaunchArgument("user_settings_file", default_value="",
+                              description="Optional JSON file for persisting panel parameter adjustments across restarts"),
+        DeclareLaunchArgument("user_settings_profile", default_value="",
+                              description="Profile key in user_settings_file (e.g. sim, real_dual, real_overhead)"),
         GroupAction([IncludeLaunchDescription(
             PythonLaunchDescriptionSource(str(Path(get_package_share_directory("rebotarm_moveit_config"))
                                                / "launch/hardware.launch.py")),
@@ -161,6 +165,8 @@ def generate_launch_description():
                 "grasp_close_margin_m": ParameterValue(LaunchConfiguration("grasp_close_margin_m"), value_type=float),
                 "allow_soft_cup_grasp": ParameterValue(LaunchConfiguration("allow_soft_cup_grasp"), value_type=bool),
                 "auto_home_after_transfer": ParameterValue(LaunchConfiguration("auto_home_after_transfer"), value_type=bool),
+                "user_settings_file": ParameterValue(LaunchConfiguration("user_settings_file"), value_type=str),
+                "user_settings_profile": ParameterValue(LaunchConfiguration("user_settings_profile"), value_type=str),
             }],
         ),
         Node(

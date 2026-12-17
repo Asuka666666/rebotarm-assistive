@@ -77,7 +77,7 @@ public:
         has_overhead_ = false;
         overhead_image_ = QImage();
         overhead_view_->setPixmap(QPixmap());
-        overhead_view_->setText(QString::fromUtf8("顶部相机画面已中断"));
+        overhead_view_->setText(QString::fromUtf8("等待顶部相机画面…\n（仅真机模式启用）"));
       }
       if (has_wrist_ && now - last_wrist_ > std::chrono::seconds(4)) {
         has_wrist_ = false;
@@ -181,8 +181,9 @@ private:
   }
 
   void bind() {
+    const auto preview_qos = rclcpp::SensorDataQoS().keep_last(1);
     user_sub_ = node_->create_subscription<sensor_msgs::msg::Image>(
-      user_topic_, rclcpp::QoS(1),
+      user_topic_, preview_qos,
       [this](sensor_msgs::msg::Image::ConstSharedPtr msg) {
         QImage img = to_qimage(*msg);
         if (img.isNull()) return;
@@ -192,7 +193,7 @@ private:
         render_view(user_view_, user_image_);
       });
     overhead_sub_ = node_->create_subscription<sensor_msgs::msg::Image>(
-      overhead_topic_, rclcpp::QoS(1),
+      overhead_topic_, preview_qos,
       [this](sensor_msgs::msg::Image::ConstSharedPtr msg) {
         QImage img = to_qimage(*msg);
         if (img.isNull()) return;
@@ -202,7 +203,7 @@ private:
         render_view(overhead_view_, overhead_image_);
       });
     wrist_sub_ = node_->create_subscription<sensor_msgs::msg::Image>(
-      wrist_topic_, rclcpp::QoS(1),
+      wrist_topic_, preview_qos,
       [this](sensor_msgs::msg::Image::ConstSharedPtr msg) {
         QImage img = to_qimage(*msg);
         if (img.isNull()) return;
