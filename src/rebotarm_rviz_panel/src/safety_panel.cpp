@@ -1,7 +1,9 @@
 #include <chrono>
 #include <cmath>
 #include <functional>
+#include <map>
 #include <memory>
+#include <set>
 #include <vector>
 #include <QAbstractSpinBox>
 #include <QApplication>
@@ -431,7 +433,7 @@ public:
     scan_outer->addLayout(scan_ctrl);
 
     scan_banner_ = new QLabel(QString::fromUtf8(
-      "开启后自动轮流高亮选项，按「空格键」触发当前高亮项（运动中按空格立即急停）"));
+      "两级扫描：先扫描大模块，按「空格键」进入后再扫描模块内选项（运动中按空格立即急停）"));
     scan_banner_->setWordWrap(true);
     scan_banner_->setAlignment(Qt::AlignCenter);
     scan_banner_->setStyleSheet(
@@ -484,6 +486,15 @@ public:
     // button is temporarily disabled (which otherwise causes the panel to auto-scroll).
     for (auto *btn : content->findChildren<QPushButton *>()) {
       btn->setFocusPolicy(Qt::NoFocus);
+    }
+    for (auto *btn : {
+      serve_mouth_, locate_head_, retract_mouth_,
+      move_fwd_, move_bwd_, move_left_, move_right_, move_target_,
+      run_, return_, stop_,
+      voice_listen_, voice_cont_, vision_gesture_, vision_face_,
+      reset_scene_, random_scene_
+    }) {
+      if (btn) btn_base_styles_[btn] = btn->styleSheet();
     }
     // Disable mouse-wheel edits on all spinboxes and combo boxes so scrolling the
     // panel with the wheel never accidentally alters coordinates, offsets, or modes.
@@ -703,23 +714,23 @@ public:
       auto_locate_head_->setEnabled(editable && !holding_at_mouth_);
       serve_mouth_->setEnabled(can_table_task && serve_mouth_client_ && serve_mouth_client_->service_is_ready());
       retract_mouth_->setEnabled(can_move && retract_mouth_client_ && retract_mouth_client_->service_is_ready());
-      set_style_if_changed(retract_mouth_, holding_at_mouth_ ? colored_btn_style("#e65100") : QString());
+      set_button_base_style(retract_mouth_, holding_at_mouth_ ? colored_btn_style("#e65100") : QString());
       const bool voice_listen_ready = voice_listen_client_ && voice_listen_client_->service_is_ready();
       const bool voice_cont_ready = voice_cont_client_ && voice_cont_client_->service_is_ready();
       if (stop_only_) voice_box_->setVisible(voice_listen_ready || voice_cont_ready);
       voice_listen_->setEnabled(!pending_ && voice_model_ready_ && !voice_continuous_ && voice_listen_ready);
       voice_cont_->setEnabled(!pending_ && voice_model_ready_ && voice_cont_ready);
       voice_cont_->setText(voice_continuous_ ? QString::fromUtf8("停止持续监听") : QString::fromUtf8("持续免手监听"));
-      set_style_if_changed(voice_cont_, voice_continuous_ ? colored_btn_style("#2e7d32") : QString());
+      set_button_base_style(voice_cont_, voice_continuous_ ? colored_btn_style("#2e7d32") : QString());
       const bool vg_ready = vision_gesture_client_ && vision_gesture_client_->service_is_ready();
       const bool vf_ready = vision_face_client_ && vision_face_client_->service_is_ready();
       if (stop_only_) vision_box_->setVisible(vg_ready || vf_ready);
       vision_gesture_->setEnabled(!pending_ && vg_ready);
       vision_face_->setEnabled(!pending_ && vf_ready);
       vision_gesture_->setText(vision_gesture_on_ ? QString::fromUtf8("关闭手势控制") : QString::fromUtf8("开启手势控制"));
-      set_style_if_changed(vision_gesture_, colored_btn_style(vision_gesture_on_ ? "#2e7d32" : "#00695c"));
+      set_button_base_style(vision_gesture_, colored_btn_style(vision_gesture_on_ ? "#2e7d32" : "#00695c"));
       vision_face_->setText(vision_face_on_ ? QString::fromUtf8("关闭面部控制") : QString::fromUtf8("开启面部控制"));
-      set_style_if_changed(vision_face_, colored_btn_style(vision_face_on_ ? "#2e7d32" : "#1565c0"));
+      set_button_base_style(vision_face_, colored_btn_style(vision_face_on_ ? "#2e7d32" : "#1565c0"));
       run_->setEnabled(can_table_task && run_client_ && run_client_->service_is_ready());
       return_->setEnabled(can_move && return_client_ && return_client_->service_is_ready());
       enable_->setEnabled(idle && hardware_ && !enabled_ && enable_client_ && enable_client_->service_is_ready());
@@ -832,6 +843,17 @@ public:
         }
         return true;
       }
+      if (ke->key() == Qt::Key_Escape && ke->modifiers() == Qt::NoModifier &&
+          scan_level_ == ScanLevel::Items && QApplication::activeModalWidget() == nullptr) {
+        if (!ke->isAutoRepeat()) {
+          const auto now = std::chrono::steady_clock::now();
+          const bool fresh = now - last_state_ <= std::chrono::seconds(2);
+          const auto groups = build_scan_groups();
+          exit_scan_group(groups, QString::fromUtf8("↩ 已返回大模块扫描"), now);
+          update_scan_ui(fresh);
+        }
+        return true;
+      }
     }
     return Panel::eventFilter(obj, event);
   }
@@ -877,31 +899,151 @@ private:
   }
 
   enum class ScanContext { Offline, Moving, Locked, HoldingAtMouth, Idle };
+  enum class ScanLevel { Groups, Items };
+  static constexpr int kScanMaxInnerCycles = 2;
 
   struct ScanItem {
     QString label;
     std::function<void()> invoke;
+    QPushButton *button = nullptr;
+    bool is_back = false;
   };
+
+  struct ScanGroup {
+    QString id;
+    QString label;
+    std::vector<QGroupBox *> boxes;
+    std::vector<QPushButton *> group_buttons;
+    std::vector<ScanItem> items;
+  };
+
+  void set_button_base_style(QPushButton *btn, const QString &css) {
+    if (!btn) return;
+    btn_base_styles_[btn] = css;
+    if (!scan_enabled_ || !stop_only_) {
+      set_style_if_changed(btn, css);
+    }
+  }
+
+  static QString scan_group_box_style(bool entered) {
+    if (entered) {
+      return QString::fromUtf8(
+        "QGroupBox{border:2px solid #1565c0;border-radius:5px;margin-top:8px;background:#f0f7ff;}"
+        "QGroupBox::title{subcontrol-origin:margin;left:8px;padding:0 4px;color:#0d47a1;font-weight:bold;}");
+    }
+    return QString::fromUtf8(
+      "QGroupBox{border:2px solid #ef6c00;border-radius:5px;margin-top:8px;background:#fff8e1;}"
+      "QGroupBox::title{subcontrol-origin:margin;left:8px;padding:0 4px;color:#e65100;font-weight:bold;}");
+  }
+
+  static QString scan_btn_highlight_style(const char *bg, const char *border) {
+    return QString::fromUtf8(
+      "QPushButton{background:%1;color:white;font-weight:bold;border:2px solid %2;}"
+      "QPushButton:disabled{background:#bdbdbd;color:#eeeeee;}")
+      .arg(QString::fromLatin1(bg), QString::fromLatin1(border));
+  }
+
+  void clear_scan_highlights() {
+    for (auto *box : {mouth_box_, move_box_, voice_box_, vision_box_, scene_box_}) {
+      set_style_if_changed(box, QString());
+    }
+    for (const auto &kv : btn_base_styles_) {
+      set_style_if_changed(kv.first, kv.second);
+    }
+  }
+
+  void apply_scan_highlights(
+    const std::vector<QGroupBox *> &active_boxes,
+    bool box_entered,
+    const std::vector<QPushButton *> &group_btns,
+    QPushButton *active_btn,
+    bool level2_style,
+    bool flashing) {
+    std::set<QGroupBox *> box_set(active_boxes.begin(), active_boxes.end());
+    const QString box_css = scan_group_box_style(box_entered);
+    for (auto *box : {mouth_box_, move_box_, voice_box_, vision_box_, scene_box_}) {
+      set_style_if_changed(box, box_set.count(box) ? box_css : QString());
+    }
+    std::set<QPushButton *> group_btn_set(group_btns.begin(), group_btns.end());
+    for (const auto &kv : btn_base_styles_) {
+      QPushButton *btn = kv.first;
+      if (btn == active_btn) {
+        if (flashing) {
+          set_style_if_changed(btn, scan_btn_highlight_style("#2e7d32", "#1b5e20"));
+        } else if (level2_style) {
+          set_style_if_changed(btn, scan_btn_highlight_style("#1565c0", "#0d47a1"));
+        } else {
+          set_style_if_changed(btn, scan_btn_highlight_style("#ef6c00", "#bf360c"));
+        }
+      } else if (group_btn_set.count(btn)) {
+        if (box_entered) {
+          set_style_if_changed(btn, kv.second + QString::fromUtf8("QPushButton{border:2px solid #1565c0;}"));
+        } else {
+          set_style_if_changed(btn, scan_btn_highlight_style("#ef6c00", "#bf360c"));
+        }
+      } else {
+        set_style_if_changed(btn, kv.second);
+      }
+    }
+  }
+
+  static int find_scan_group_index(const std::vector<ScanGroup> &groups, const QString &id) {
+    if (id.isEmpty()) return -1;
+    for (int i = 0; i < static_cast<int>(groups.size()); ++i) {
+      if (groups[i].id == id) return i;
+    }
+    return -1;
+  }
+
+  void reset_scan_hierarchy() {
+    scan_level_ = ScanLevel::Groups;
+    scan_active_group_id_.clear();
+    scan_group_index_ = 0;
+    scan_item_index_ = 0;
+    scan_inner_cycles_ = 0;
+  }
+
+  void exit_scan_group(
+    const std::vector<ScanGroup> &groups,
+    const QString &flash_text,
+    std::chrono::steady_clock::time_point now) {
+    const int cur_g = find_scan_group_index(groups, scan_active_group_id_);
+    scan_level_ = ScanLevel::Groups;
+    scan_active_group_id_.clear();
+    scan_item_index_ = 0;
+    scan_inner_cycles_ = 0;
+    if (!groups.empty()) {
+      scan_group_index_ = (cur_g >= 0) ? ((cur_g + 1) % static_cast<int>(groups.size())) : 0;
+    } else {
+      scan_group_index_ = 0;
+    }
+    scan_flash_until_ = now + std::chrono::milliseconds(450);
+    scan_flash_text_ = flash_text;
+    scan_flash_item_ = false;
+    scan_timer_->start(scan_interval_ms_);
+  }
 
   void set_scan_enabled(bool enabled) {
     if (scan_enabled_ == enabled) return;
     scan_enabled_ = enabled;
-    scan_index_ = 0;
+    reset_scan_hierarchy();
     scan_last_context_ = ScanContext::Offline;
     if (scan_enabled_) {
       if (qApp) qApp->installEventFilter(this);
       scan_timer_->start(scan_interval_ms_);
       scan_toggle_->setText(QString::fromUtf8("关闭单开关扫描"));
       scan_toggle_->setStyleSheet(colored_btn_style("#2e7d32"));
-      result_->setText(QString::fromUtf8("单开关扫描已开启：按空格键触发当前高亮项（运动中按空格立即急停）"));
+      result_->setText(QString::fromUtf8(
+        "单开关两级扫描已开启：先按空格选中大模块，进入后再按空格触发模块内选项（运动中按空格立即急停）"));
     } else {
       if (qApp) qApp->removeEventFilter(this);
       scan_timer_->stop();
       scan_items_widget_->hide();
+      clear_scan_highlights();
       scan_toggle_->setText(QString::fromUtf8("开启单开关扫描"));
       scan_toggle_->setStyleSheet(colored_btn_style("#e65100"));
       scan_banner_->setText(QString::fromUtf8(
-        "开启后自动轮流高亮选项，按「空格键」触发当前高亮项（运动中按空格立即急停）"));
+        "两级扫描：先扫描大模块，按「空格键」进入后再扫描模块内选项（运动中按空格立即急停）"));
       scan_banner_->setStyleSheet(
         "background:#fff3e0;color:#bf360c;border:1px solid #ffb74d;"
         "border-radius:4px;padding:4px;font-weight:bold;font-size:11px;");
@@ -920,38 +1062,167 @@ private:
     return ScanContext::Idle;
   }
 
-  std::vector<ScanItem> build_scan_items(ScanContext ctx) {
+  std::vector<ScanItem> build_holding_scan_items() {
     std::vector<ScanItem> items;
-    if (ctx == ScanContext::HoldingAtMouth) {
-      items.push_back({QString::fromUtf8("安全缩回并放回"), [this]() { send(retract_mouth_client_); }});
-      items.push_back({QString::fromUtf8("放回并归位"), [this]() { send(return_client_); }});
-      items.push_back({QString::fromUtf8("软件急停"), [this]() { send(stop_client_); }});
-    } else if (ctx == ScanContext::Idle) {
-      items.push_back({QString::fromUtf8("送杯到嘴边"), [this]() {
+    items.push_back({QString::fromUtf8("安全缩回并放回"), [this]() { send(retract_mouth_client_); }, retract_mouth_, false});
+    items.push_back({QString::fromUtf8("放回并归位"), [this]() { send(return_client_); }, return_, false});
+    items.push_back({QString::fromUtf8("软件急停"), [this]() { send(stop_client_); }, stop_, false});
+    return items;
+  }
+
+  std::vector<ScanGroup> build_scan_groups() {
+    std::vector<ScanGroup> groups;
+    auto back_item = []() -> ScanItem {
+      return {QString::fromUtf8("↩ 返回模块选择"), nullptr, nullptr, true};
+    };
+
+    // 1. 送杯到嘴边模块
+    {
+      ScanGroup g;
+      g.id = "mouth";
+      g.label = QString::fromUtf8("🥤 送杯到嘴边");
+      g.boxes = {mouth_box_};
+      g.items.push_back({QString::fromUtf8("送杯到嘴边"), [this]() {
         if (stop_only_ && set_params_client_ && set_params_client_->service_is_ready()) {
           apply_mouth_params([this]() { send(serve_mouth_client_); });
         } else {
           send(serve_mouth_client_);
         }
-      }});
-      items.push_back({QString::fromUtf8("夹杯到托盘"), [this]() { start_transfer(); }});
-      items.push_back({QString::fromUtf8("移至绿点目标"), [this]() { start_move(move_target_client_); }});
-      items.push_back({QString::fromUtf8("机械臂归位"), [this]() { send(return_client_); }});
-      items.push_back({QString::fromUtf8("↑ 向前移杯"), [this]() { start_move(move_fwd_client_); }});
-      items.push_back({QString::fromUtf8("↓ 向后移杯"), [this]() { start_move(move_bwd_client_); }});
-      items.push_back({QString::fromUtf8("← 向左移杯"), [this]() { start_move(move_left_client_); }});
-      items.push_back({QString::fromUtf8("→ 向右移杯"), [this]() { start_move(move_right_client_); }});
+      }, serve_mouth_, false});
+      if (locate_head_client_ && locate_head_client_->service_is_ready()) {
+        g.items.push_back({QString::fromUtf8("腕部识别头部"), [this]() {
+          send(locate_head_client_);
+        }, locate_head_, false});
+      }
+      g.items.push_back(back_item());
+      groups.push_back(std::move(g));
     }
-    return items;
+
+    // 2. 水杯移动模块
+    {
+      ScanGroup g;
+      g.id = "move";
+      g.label = QString::fromUtf8("🧭 水杯移动");
+      g.boxes = {move_box_};
+      g.items.push_back({QString::fromUtf8("↑ 向前（推远）"), [this]() { start_move(move_fwd_client_); }, move_fwd_, false});
+      g.items.push_back({QString::fromUtf8("↓ 向后（拉近）"), [this]() { start_move(move_bwd_client_); }, move_bwd_, false});
+      g.items.push_back({QString::fromUtf8("← 向左移"), [this]() { start_move(move_left_client_); }, move_left_, false});
+      g.items.push_back({QString::fromUtf8("→ 向右移"), [this]() { start_move(move_right_client_); }, move_right_, false});
+      g.items.push_back({QString::fromUtf8("移至绿点目标"), [this]() { start_move(move_target_client_); }, move_target_, false});
+      g.items.push_back(back_item());
+      groups.push_back(std::move(g));
+    }
+
+    // 3. 夹杯与归位模块
+    {
+      ScanGroup g;
+      g.id = "cup_ops";
+      g.label = QString::fromUtf8("📦 夹杯与归位");
+      g.group_buttons = {run_, return_};
+      g.items.push_back({QString::fromUtf8("一键夹杯到托盘"), [this]() { start_transfer(); }, run_, false});
+      g.items.push_back({QString::fromUtf8("机械臂归位"), [this]() { send(return_client_); }, return_, false});
+      g.items.push_back(back_item());
+      groups.push_back(std::move(g));
+    }
+
+    // 4. 语音与视觉控制模块（仅在对应节点在线时出现）
+    {
+      ScanGroup g;
+      g.id = "assistive";
+      g.label = QString::fromUtf8("🎙 语音与视觉");
+      if (voice_box_->isVisible()) g.boxes.push_back(voice_box_);
+      if (vision_box_->isVisible()) g.boxes.push_back(vision_box_);
+      if (voice_box_->isVisible() && voice_listen_->isEnabled()) {
+        g.items.push_back({QString::fromUtf8("按一下说话"), [this]() {
+          if (!pending_) send(voice_listen_client_);
+        }, voice_listen_, false});
+      }
+      if (voice_box_->isVisible() && voice_cont_->isEnabled()) {
+        g.items.push_back({
+          voice_continuous_ ? QString::fromUtf8("停止持续监听") : QString::fromUtf8("持续免手监听"),
+          [this]() { if (!pending_) send(voice_cont_client_); },
+          voice_cont_, false
+        });
+      }
+      if (vision_box_->isVisible() && vision_gesture_->isEnabled()) {
+        g.items.push_back({
+          vision_gesture_on_ ? QString::fromUtf8("关闭手势控制") : QString::fromUtf8("开启手势控制"),
+          [this]() { if (!pending_) send(vision_gesture_client_); },
+          vision_gesture_, false
+        });
+      }
+      if (vision_box_->isVisible() && vision_face_->isEnabled()) {
+        g.items.push_back({
+          vision_face_on_ ? QString::fromUtf8("关闭面部控制") : QString::fromUtf8("开启面部控制"),
+          [this]() { if (!pending_) send(vision_face_client_); },
+          vision_face_, false
+        });
+      }
+      if (!g.items.empty()) {
+        g.items.push_back(back_item());
+        groups.push_back(std::move(g));
+      }
+    }
+
+    // 5. 仿真场景模块（仅在仿真模式可见时出现）
+    if (scene_box_->isVisible()) {
+      ScanGroup g;
+      g.id = "scene";
+      g.label = QString::fromUtf8("🎲 仿真场景");
+      g.boxes = {scene_box_};
+      if (random_scene_->isEnabled()) {
+        g.items.push_back({QString::fromUtf8("随机摆放"), [this]() {
+          if (!pending_) send(random_scene_client_);
+        }, random_scene_, false});
+      }
+      if (reset_scene_->isEnabled()) {
+        g.items.push_back({QString::fromUtf8("默认位置"), [this]() {
+          reset_scene_->click();
+        }, reset_scene_, false});
+      }
+      if (!g.items.empty()) {
+        g.items.push_back(back_item());
+        groups.push_back(std::move(g));
+      }
+    }
+
+    return groups;
   }
 
   void advance_scan() {
     if (!scan_enabled_) return;
-    const bool fresh = std::chrono::steady_clock::now() - last_state_ <= std::chrono::seconds(2);
+    const auto now = std::chrono::steady_clock::now();
+    const bool fresh = now - last_state_ <= std::chrono::seconds(2);
     const auto ctx = current_scan_context(fresh);
-    const auto items = build_scan_items(ctx);
-    if (!items.empty()) {
-      scan_index_ = (scan_index_ + 1) % static_cast<int>(items.size());
+    if (ctx == ScanContext::HoldingAtMouth) {
+      const auto items = build_holding_scan_items();
+      if (!items.empty()) {
+        scan_item_index_ = (scan_item_index_ + 1) % static_cast<int>(items.size());
+      }
+    } else if (ctx == ScanContext::Idle) {
+      const auto groups = build_scan_groups();
+      if (groups.empty()) {
+        reset_scan_hierarchy();
+      } else if (scan_level_ == ScanLevel::Groups) {
+        scan_group_index_ = (scan_group_index_ + 1) % static_cast<int>(groups.size());
+      } else {
+        const int g_idx = find_scan_group_index(groups, scan_active_group_id_);
+        if (g_idx < 0 || groups[g_idx].items.empty()) {
+          reset_scan_hierarchy();
+        } else {
+          const int n = static_cast<int>(groups[g_idx].items.size());
+          const int next = (scan_item_index_ + 1) % n;
+          if (next == 0) {
+            ++scan_inner_cycles_;
+            if (scan_inner_cycles_ >= kScanMaxInnerCycles) {
+              exit_scan_group(groups, QString::fromUtf8("↩ 两轮未选，已自动返回大模块扫描"), now);
+              update_scan_ui(fresh);
+              return;
+            }
+          }
+          scan_item_index_ = next;
+        }
+      }
     }
     update_scan_ui(fresh);
   }
@@ -986,13 +1257,58 @@ private:
       return;
     }
 
-    const auto items = build_scan_items(ctx);
-    if (items.empty()) return;
-    const int idx = std::max(0, std::min(scan_index_, static_cast<int>(items.size()) - 1));
+    if (ctx == ScanContext::HoldingAtMouth) {
+      const auto items = build_holding_scan_items();
+      if (items.empty()) return;
+      const int idx = std::max(0, std::min(scan_item_index_, static_cast<int>(items.size()) - 1));
+      scan_flash_until_ = now + std::chrono::milliseconds(500);
+      scan_flash_text_ = QString::fromUtf8("✓ 已触发：%1").arg(items[idx].label);
+      scan_flash_item_ = true;
+      if (items[idx].invoke) items[idx].invoke();
+      scan_timer_->start(scan_interval_ms_);
+      update_scan_ui(fresh);
+      return;
+    }
+
+    if (ctx != ScanContext::Idle) return;
+    const auto groups = build_scan_groups();
+    if (groups.empty()) return;
+
+    // Level 1: Select a big module and enter Level 2 scanning inside it.
+    if (scan_level_ == ScanLevel::Groups) {
+      const int g_idx = std::max(0, std::min(scan_group_index_, static_cast<int>(groups.size()) - 1));
+      scan_level_ = ScanLevel::Items;
+      scan_group_index_ = g_idx;
+      scan_active_group_id_ = groups[g_idx].id;
+      scan_item_index_ = 0;
+      scan_inner_cycles_ = 0;
+      scan_flash_until_ = now + std::chrono::milliseconds(380);
+      scan_flash_text_ = QString::fromUtf8("✓ 已进入模块：%1").arg(groups[g_idx].label);
+      scan_flash_item_ = false;
+      scan_timer_->start(scan_interval_ms_);
+      update_scan_ui(fresh);
+      return;
+    }
+
+    // Level 2: Trigger highlighted item inside the selected module, or return to Level 1.
+    const int g_idx = find_scan_group_index(groups, scan_active_group_id_);
+    if (g_idx < 0 || groups[g_idx].items.empty()) {
+      reset_scan_hierarchy();
+      update_scan_ui(fresh);
+      return;
+    }
+    const auto &items = groups[g_idx].items;
+    const int idx = std::max(0, std::min(scan_item_index_, static_cast<int>(items.size()) - 1));
+    if (items[idx].is_back) {
+      exit_scan_group(groups, QString::fromUtf8("↩ 已返回大模块扫描"), now);
+      update_scan_ui(fresh);
+      return;
+    }
+    scan_inner_cycles_ = 0;
     scan_flash_until_ = now + std::chrono::milliseconds(500);
-    scan_flash_text_ = QString::fromUtf8("✓ 已触发：%1").arg(items[idx].label);
-    items[idx].invoke();
-    // Restart scan timer so the user gets a clean full interval before the next step.
+    scan_flash_text_ = QString::fromUtf8("✓ 已执行：%1").arg(items[idx].label);
+    scan_flash_item_ = true;
+    if (items[idx].invoke) items[idx].invoke();
     scan_timer_->start(scan_interval_ms_);
     update_scan_ui(fresh);
   }
@@ -1003,13 +1319,14 @@ private:
     const auto ctx = current_scan_context(fresh);
     if (ctx != scan_last_context_) {
       scan_last_context_ = ctx;
-      scan_index_ = 0;
+      reset_scan_hierarchy();
       scan_timer_->start(scan_interval_ms_);
     }
     const bool flashing = now < scan_flash_until_;
 
     if (ctx == ScanContext::Moving) {
       scan_items_widget_->hide();
+      clear_scan_highlights();
       scan_banner_->setText(flashing
         ? scan_flash_text_
         : QString::fromUtf8("⚠ 机械臂运动中 · 按【空格键】立即急停"));
@@ -1020,6 +1337,7 @@ private:
     }
     if (ctx == ScanContext::Locked) {
       scan_items_widget_->hide();
+      clear_scan_highlights();
       scan_banner_->setText(flashing
         ? scan_flash_text_
         : QString::fromUtf8("🔒 已急停锁止 · 按【空格键】解除软件锁止"));
@@ -1030,6 +1348,7 @@ private:
     }
     if (ctx == ScanContext::Offline) {
       scan_items_widget_->hide();
+      clear_scan_highlights();
       scan_banner_->setText(QString::fromUtf8("等待机械臂空闲就绪（真机模式请确认电机已使能）"));
       scan_banner_->setStyleSheet(
         "background:#eceff1;color:#455a64;border:1px solid #b0bec5;"
@@ -1037,40 +1356,155 @@ private:
       return;
     }
 
-    const auto items = build_scan_items(ctx);
-    if (items.empty()) {
-      scan_items_widget_->hide();
+    if (ctx == ScanContext::HoldingAtMouth) {
+      const auto items = build_holding_scan_items();
+      if (items.empty()) {
+        scan_items_widget_->hide();
+        clear_scan_highlights();
+        return;
+      }
+      if (scan_item_index_ >= static_cast<int>(items.size())) scan_item_index_ = 0;
+      const auto &cur = items[scan_item_index_];
+      if (flashing) {
+        scan_banner_->setText(scan_flash_text_);
+        scan_banner_->setStyleSheet(
+          "background:#2e7d32;color:white;border:2px solid #1b5e20;"
+          "border-radius:4px;padding:5px;font-weight:bold;font-size:11px;");
+      } else {
+        scan_banner_->setText(QString::fromUtf8("🥤 嘴边持杯中 · 当前：%1（按空格执行）").arg(cur.label));
+        scan_banner_->setStyleSheet(
+          "background:#e3f2fd;color:#0d47a1;border:1px solid #64b5f6;"
+          "border-radius:4px;padding:5px;font-weight:bold;font-size:11px;");
+      }
+      apply_scan_highlights({mouth_box_}, true, {}, cur.button, false, flashing);
+      scan_items_widget_->show();
+      for (int i = 0; i < static_cast<int>(scan_tiles_.size()); ++i) {
+        auto *tile = scan_tiles_[i];
+        if (i < static_cast<int>(items.size())) {
+          const bool active = (i == scan_item_index_);
+          tile->setText(active ? QString::fromUtf8("▶ %1").arg(items[i].label) : items[i].label);
+          if (active) {
+            tile->setStyleSheet(flashing
+              ? "background:#2e7d32;color:white;border:2px solid #1b5e20;border-radius:4px;font-weight:bold;padding:3px;"
+              : "background:#ef6c00;color:white;border:2px solid #bf360c;border-radius:4px;font-weight:bold;padding:3px;");
+          } else {
+            tile->setStyleSheet(
+              "background:#f3f4f6;color:#374151;border:1px solid #d1d5db;border-radius:4px;padding:3px;");
+          }
+          tile->show();
+        } else {
+          tile->hide();
+        }
+      }
       return;
     }
-    if (scan_index_ >= static_cast<int>(items.size())) scan_index_ = 0;
-    const QString cur_label = items[scan_index_].label;
+
+    // Idle: Two-level hierarchical scanning (Groups -> Items inside selected group)
+    const auto groups = build_scan_groups();
+    if (groups.empty()) {
+      scan_items_widget_->hide();
+      clear_scan_highlights();
+      return;
+    }
+
+    if (scan_level_ == ScanLevel::Groups) {
+      if (scan_group_index_ >= static_cast<int>(groups.size())) scan_group_index_ = 0;
+      const auto &cur_group = groups[scan_group_index_];
+      if (flashing) {
+        scan_banner_->setText(scan_flash_text_);
+        scan_banner_->setStyleSheet(
+          "background:#2e7d32;color:white;border:2px solid #1b5e20;"
+          "border-radius:4px;padding:5px;font-weight:bold;font-size:11px;");
+      } else {
+        scan_banner_->setText(
+          QString::fromUtf8("【1/2 大模块扫描】当前：%1 · 按【空格键】进入").arg(cur_group.label));
+        scan_banner_->setStyleSheet(
+          "background:#fff8e1;color:#e65100;border:2px solid #ffb300;"
+          "border-radius:4px;padding:5px;font-weight:bold;font-size:11px;");
+      }
+      apply_scan_highlights(cur_group.boxes, false, cur_group.group_buttons, nullptr, false, flashing);
+
+      scan_items_widget_->show();
+      for (int i = 0; i < static_cast<int>(scan_tiles_.size()); ++i) {
+        auto *tile = scan_tiles_[i];
+        if (i < static_cast<int>(groups.size())) {
+          const bool active = (i == scan_group_index_);
+          int action_count = 0;
+          for (const auto &it : groups[i].items) {
+            if (!it.is_back) ++action_count;
+          }
+          const QString caption = QString::fromUtf8("%1 (%2项)").arg(groups[i].label).arg(action_count);
+          tile->setText(active ? QString::fromUtf8("▶ %1").arg(caption) : caption);
+          if (active) {
+            tile->setStyleSheet(flashing
+              ? "background:#2e7d32;color:white;border:2px solid #1b5e20;border-radius:4px;font-weight:bold;padding:4px;"
+              : "background:#ef6c00;color:white;border:2px solid #bf360c;border-radius:4px;font-weight:bold;padding:4px;");
+          } else {
+            tile->setStyleSheet(
+              "background:#fffaf0;color:#4e342e;border:1px solid #ffcc80;border-radius:4px;font-weight:bold;padding:4px;");
+          }
+          tile->show();
+        } else {
+          tile->hide();
+        }
+      }
+      return;
+    }
+
+    // Level 2: Scanning items inside the selected module
+    int g_idx = find_scan_group_index(groups, scan_active_group_id_);
+    if (g_idx < 0 || groups[g_idx].items.empty()) {
+      reset_scan_hierarchy();
+      update_scan_ui(fresh);
+      return;
+    }
+    scan_group_index_ = g_idx;
+    const auto &group = groups[g_idx];
+    const auto &items = group.items;
+    if (scan_item_index_ >= static_cast<int>(items.size())) scan_item_index_ = 0;
+    const auto &cur = items[scan_item_index_];
+
     if (flashing) {
       scan_banner_->setText(scan_flash_text_);
       scan_banner_->setStyleSheet(
         "background:#2e7d32;color:white;border:2px solid #1b5e20;"
         "border-radius:4px;padding:5px;font-weight:bold;font-size:11px;");
-    } else if (ctx == ScanContext::HoldingAtMouth) {
-      scan_banner_->setText(QString::fromUtf8("🥤 嘴边持杯中 · 当前：%1（按空格执行）").arg(cur_label));
+    } else if (cur.is_back) {
+      scan_banner_->setText(
+        QString::fromUtf8("【2/2 %1】当前：%2 · 按【空格键】返回上级").arg(group.label, cur.label));
       scan_banner_->setStyleSheet(
-        "background:#e3f2fd;color:#0d47a1;border:1px solid #64b5f6;"
+        "background:#fff3e0;color:#bf360c;border:2px solid #fb8c00;"
         "border-radius:4px;padding:5px;font-weight:bold;font-size:11px;");
     } else {
-      scan_banner_->setText(QString::fromUtf8("▶ 按【空格键】执行：%1").arg(cur_label));
+      scan_banner_->setText(
+        QString::fromUtf8("【2/2 %1】当前：%2 · 按【空格键】执行").arg(group.label, cur.label));
       scan_banner_->setStyleSheet(
-        "background:#fff8e1;color:#e65100;border:1px solid #ffb300;"
+        "background:#e3f2fd;color:#0d47a1;border:2px solid #1976d2;"
         "border-radius:4px;padding:5px;font-weight:bold;font-size:11px;");
     }
+    const bool item_flash = flashing && scan_flash_item_;
+    apply_scan_highlights(group.boxes, true, group.group_buttons, cur.button, true, item_flash);
 
     scan_items_widget_->show();
     for (int i = 0; i < static_cast<int>(scan_tiles_.size()); ++i) {
       auto *tile = scan_tiles_[i];
       if (i < static_cast<int>(items.size())) {
-        const bool active = (i == scan_index_);
+        const bool active = (i == scan_item_index_);
         tile->setText(active ? QString::fromUtf8("▶ %1").arg(items[i].label) : items[i].label);
         if (active) {
-          tile->setStyleSheet(flashing
-            ? "background:#2e7d32;color:white;border:2px solid #1b5e20;border-radius:4px;font-weight:bold;padding:3px;"
-            : "background:#ef6c00;color:white;border:2px solid #bf360c;border-radius:4px;font-weight:bold;padding:3px;");
+          if (item_flash) {
+            tile->setStyleSheet(
+              "background:#2e7d32;color:white;border:2px solid #1b5e20;border-radius:4px;font-weight:bold;padding:3px;");
+          } else if (items[i].is_back) {
+            tile->setStyleSheet(
+              "background:#f57c00;color:white;border:2px solid #bf360c;border-radius:4px;font-weight:bold;padding:3px;");
+          } else {
+            tile->setStyleSheet(
+              "background:#1565c0;color:white;border:2px solid #0d47a1;border-radius:4px;font-weight:bold;padding:3px;");
+          }
+        } else if (items[i].is_back) {
+          tile->setStyleSheet(
+            "background:#fff3e0;color:#bf360c;border:1px dashed #fb8c00;border-radius:4px;font-weight:bold;padding:3px;");
         } else {
           tile->setStyleSheet(
             "background:#f3f4f6;color:#374151;border:1px solid #d1d5db;border-radius:4px;padding:3px;");
@@ -1797,10 +2231,16 @@ private:
   bool vision_face_on_ = false;
   bool scan_enabled_ = false;
   int scan_interval_ms_ = 1200;
-  int scan_index_ = 0;
+  ScanLevel scan_level_ = ScanLevel::Groups;
+  int scan_group_index_ = 0;
+  int scan_item_index_ = 0;
+  int scan_inner_cycles_ = 0;
+  QString scan_active_group_id_;
   ScanContext scan_last_context_ = ScanContext::Offline;
   QString scan_flash_text_;
+  bool scan_flash_item_ = false;
   std::chrono::steady_clock::time_point scan_last_trigger_{}, scan_flash_until_{};
+  std::map<QPushButton *, QString> btn_base_styles_;
   bool enabled_ = false;
   bool control_active_ = false;
   bool stop_only_ = false;

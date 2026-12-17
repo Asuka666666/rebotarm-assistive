@@ -48,6 +48,7 @@ int main(int argc, char **argv) {
       "/cup_transfer/mode_state", rclcpp::QoS(1).transient_local());
     bool home_received = false;
     bool scan_serve_received = false, scan_stop_received = false, scan_release_received = false;
+    bool scan_entered_group_ok = false, scan_back_to_groups_ok = false, scan_move_fwd_received = false;
     double last_pitch_param = -1.0;
     int enable_requests = 0, disable_requests = 0;
     auto cup_params = node->create_service<rcl_interfaces::srv::SetParameters>(
@@ -69,6 +70,11 @@ int main(int argc, char **argv) {
     auto cup_serve = node->create_service<std_srvs::srv::Trigger>("/cup_transfer/serve_to_mouth",
       [&](std_srvs::srv::Trigger::Request::SharedPtr, std_srvs::srv::Trigger::Response::SharedPtr response) {
         scan_serve_received = true;
+        response->success = true;
+      });
+    auto cup_move_fwd = node->create_service<std_srvs::srv::Trigger>("/cup_transfer/move_forward",
+      [&](std_srvs::srv::Trigger::Request::SharedPtr, std_srvs::srv::Trigger::Response::SharedPtr response) {
+        scan_move_fwd_received = true;
         response->success = true;
       });
     auto cup_stop = node->create_service<std_srvs::srv::Trigger>("/cup_transfer/safety_stop",
@@ -93,6 +99,7 @@ int main(int argc, char **argv) {
       });
     QPushButton *return_button = nullptr, *enable_button = nullptr, *disable_button = nullptr;
     QPushButton *vision_gesture_button = nullptr, *vision_face_button = nullptr, *scan_button = nullptr;
+    QPushButton *scan_faster_button = nullptr;
     for (auto *button : panel->findChildren<QPushButton *>()) {
       if (button->text() == QString::fromUtf8("归位")) return_button = button;
       if (button->text() == QString::fromUtf8("电机使能")) enable_button = button;
@@ -100,10 +107,12 @@ int main(int argc, char **argv) {
       if (button->text() == QString::fromUtf8("开启手势控制")) vision_gesture_button = button;
       if (button->text() == QString::fromUtf8("开启面部控制")) vision_face_button = button;
       if (button->text() == QString::fromUtf8("开启单开关扫描")) scan_button = button;
+      if (button->text() == QString::fromUtf8("快")) scan_faster_button = button;
     }
     if (!return_button || !return_button->isVisible() || return_button->isEnabled() ||
       !enable_button || enable_button->isVisible() || !disable_button || disable_button->isVisible() ||
-      !vision_gesture_button || !vision_face_button || !scan_button || !scan_button->isVisible()) return 2;
+      !vision_gesture_button || !vision_face_button || !scan_button || !scan_button->isVisible() ||
+      !scan_faster_button) return 2;
     QComboBox *pitch_mode = nullptr;
     for (auto *combo : panel->findChildren<QComboBox *>()) {
       if (combo->count() >= 2 && combo->itemData(0).toString() == "auto") {
@@ -137,7 +146,14 @@ int main(int argc, char **argv) {
     cup_json_status->publish(status_json);
     int ticks = 0;
     int phase = 0;
+    int phase_tick = 0;
     bool mode_resync_ok = false;
+    auto has_visible_label = [&](const QString &needle) {
+      for (auto *lbl : panel->findChildren<QLabel *>()) {
+        if (lbl->isVisible() && lbl->text().contains(needle)) return true;
+      }
+      return false;
+    };
     auto confirm_disable = [&](QMessageBox::StandardButton choice) {
       QTimer::singleShot(0, [&panel, choice]() {
         if (auto *dialog = panel->findChild<QMessageBox *>()) dialog->button(choice)->click();
@@ -189,7 +205,14 @@ int main(int argc, char **argv) {
       }
       if (phase == 5 && home_received && last_pitch_param == 60.0 && return_button->isEnabled()) {
         scan_button->click();
-        press_space();  // Idle item 0 -> serve_to_mouth
+        press_space();  // Level 1 -> enter Module 0 (送杯到嘴边), must NOT trigger serve yet
+        if (!scan_serve_received && has_visible_label(QString::fromUtf8("返回模块选择"))) {
+          scan_entered_group_ok = true;
+        }
+        phase = 51;
+        phase_tick = ticks;
+      } else if (phase == 51 && ticks - phase_tick >= 16) {
+        press_space();  // Level 2 item 0 -> serve_to_mouth (after >400ms debounce, <1200ms step)
         phase = 6;
       }
       if (phase == 6 && scan_serve_received && !return_button->isEnabled()) {
@@ -200,6 +223,33 @@ int main(int argc, char **argv) {
         if (ticks % 16 == 0) press_space();  // Locked -> safety_release (respects 400ms debounce)
       }
       if (phase == 7 && scan_release_received) {
+        phase = 71;
+        phase_tick = ticks;
+      } else if (phase == 71 && return_button->isEnabled() && ticks - phase_tick >= 16) {
+        // Speed up scan to 600ms, enter Module 0, then wait for "▶ ↩ 返回模块选择" to back out to Module 1 (水杯移动).
+        scan_faster_button->click();
+        scan_faster_button->click();
+        press_space();  // Level 1 -> enter Module 0 (送杯到嘴边)
+        phase = 72;
+        phase_tick = ticks;
+      } else if (phase == 72 && ticks - phase_tick >= 16 &&
+                 has_visible_label(QString::fromUtf8("▶ ↩ 返回模块选择"))) {
+        press_space();  // Back out to Level 1 -> advances to Module 1 (水杯移动)
+        if (has_visible_label(QString::fromUtf8("▶ 🧭 水杯移动"))) {
+          scan_back_to_groups_ok = true;
+        }
+        phase = 73;
+        phase_tick = ticks;
+      } else if (phase == 73 && ticks - phase_tick >= 16) {
+        // Restore 1.2s interval so we have plenty of time to trigger item 0 inside 水杯移动.
+        press_space();  // Enter Module 1 (水杯移动)
+        phase = 74;
+        phase_tick = ticks;
+      } else if (phase == 74 && ticks - phase_tick >= 15 &&
+                 has_visible_label(QString::fromUtf8("▶ ↑ 向前（推远）"))) {
+        press_space();  // Trigger move_forward inside 水杯移动
+        phase = 75;
+      } else if (phase == 75 && scan_move_fwd_received) {
         scan_button->click();
         std_msgs::msg::String switching_msg;
         switching_msg.data = R"({"switching":true,"target":"real","vision_mode":"overhead","message":"正在当前窗口切换至单相机模式…"})";
@@ -217,14 +267,15 @@ int main(int argc, char **argv) {
         mode_resync_ok = true;
         app.quit();
       }
-      if (++ticks > 300) app.quit();
+      if (++ticks > 450) app.quit();
     });
     timer.start(30);
     app.exec();
     panel.reset();
     rclcpp::shutdown();
     return home_received && enable_requests == 2 && disable_requests == 1 && last_pitch_param == 60.0 &&
-      scan_serve_received && scan_stop_received && scan_release_received && mode_resync_ok ? 0 : 1;
+      scan_entered_group_ok && scan_serve_received && scan_stop_received && scan_release_received &&
+      scan_back_to_groups_ok && scan_move_fwd_received && mode_resync_ok ? 0 : 1;
   }
   QPushButton *home_button = nullptr, *stop_button = nullptr, *release_button = nullptr;
   for (auto button : panel->findChildren<QPushButton *>()) {
