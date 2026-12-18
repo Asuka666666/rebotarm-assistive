@@ -351,6 +351,59 @@ public:
     mouth_outer->addWidget(mouth_hint);
     mouth_box_->hide();
 
+    pour_box_ = new QGroupBox(QString::fromUtf8("自动倒水（双杯 A / B）"), this);
+    auto *pour_outer = new QVBoxLayout(pour_box_);
+    pour_outer->setContentsMargins(6, 4, 6, 4);
+    pour_outer->setSpacing(4);
+    pour_status_label_ = new QLabel(QString::fromUtf8("双杯状态：等待顶视相机识别 A、B 两个杯子"));
+    pour_status_label_->setWordWrap(true);
+    pour_status_label_->setStyleSheet("color:#555;font-size:11px;font-weight:bold;");
+    pour_outer->addWidget(pour_status_label_);
+    auto *pour_btns = new QHBoxLayout;
+    pour_btns->setContentsMargins(0, 0, 0, 0);
+    pour_btns->setSpacing(4);
+    pour_ab_ = new QPushButton(QString::fromUtf8("A → B 倒水"));
+    pour_ab_->setMinimumHeight(32);
+    pour_ab_->setStyleSheet(colored_btn_style("#2e7d32"));
+    pour_ab_->setToolTip(QString::fromUtf8("真机先用腕部相机分别对准 B、A 两杯，再将 A 杯的水缓慢倒入 B 杯并放回原位"));
+    pour_ab_->setEnabled(false);
+    pour_ba_ = new QPushButton(QString::fromUtf8("B → A 倒水"));
+    pour_ba_->setMinimumHeight(32);
+    pour_ba_->setStyleSheet(colored_btn_style("#0277bd"));
+    pour_ba_->setToolTip(QString::fromUtf8("真机先用腕部相机分别对准 A、B 两杯，再将 B 杯的水缓慢倒入 A 杯并放回原位"));
+    pour_ba_->setEnabled(false);
+    pour_btns->addWidget(pour_ab_);
+    pour_btns->addWidget(pour_ba_);
+    pour_outer->addLayout(pour_btns);
+    auto *pour_grid = new QGridLayout;
+    pour_grid->setContentsMargins(0, 0, 0, 0);
+    pour_grid->setHorizontalSpacing(4);
+    pour_grid->setVerticalSpacing(3);
+    pour_tilt_spin_ = new QDoubleSpinBox;
+    pour_tilt_spin_->setRange(45.0, 105.0);
+    pour_tilt_spin_->setSingleStep(5.0);
+    pour_tilt_spin_->setDecimals(0);
+    pour_tilt_spin_->setSuffix(QString::fromUtf8(" °"));
+    pour_tilt_spin_->setValue(95.0);
+    pour_tilt_spin_->setToolTip(QString::fromUtf8("最大倾倒角度（45°～105°，默认 95°）"));
+    pour_radial_spin_ = new QDoubleSpinBox;
+    pour_radial_spin_->setRange(-60.0, 60.0);
+    pour_radial_spin_->setSingleStep(2.0);
+    pour_radial_spin_->setDecimals(1);
+    pour_radial_spin_->setSuffix(QString::fromUtf8(" mm"));
+    pour_radial_spin_->setValue(-18.0);
+    pour_radial_spin_->setToolTip(QString::fromUtf8("倒水高位径向微调（负值=靠近底座，抵消高位重力下垂外摆；默认 -18 mm）"));
+    pour_grid->addWidget(new QLabel(QString::fromUtf8("倾角")), 0, 0);
+    pour_grid->addWidget(pour_tilt_spin_, 0, 1);
+    pour_grid->addWidget(new QLabel(QString::fromUtf8("径向补偿")), 0, 2);
+    pour_grid->addWidget(pour_radial_spin_, 0, 3);
+    pour_outer->addLayout(pour_grid);
+    auto *pour_hint = new QLabel(QString::fromUtf8("双杯腕部精对中 · 缓慢倾倒 + 1.5 s 沥水停顿 · 自动回正"));
+    pour_hint->setWordWrap(true);
+    pour_hint->setStyleSheet("color:#555;font-size:11px;");
+    pour_outer->addWidget(pour_hint);
+    pour_box_->hide();
+
     voice_box_ = new QGroupBox(QString::fromUtf8("英文语音控制（端侧 Whisper）"), this);
     auto *voice_outer = new QVBoxLayout(voice_box_);
     voice_outer->setContentsMargins(6, 4, 6, 4);
@@ -463,6 +516,7 @@ public:
     layout->addWidget(vision_box_);
     layout->addWidget(scan_box_);
     layout->addWidget(mouth_box_);
+    layout->addWidget(pour_box_);
     layout->addWidget(move_box_);
     layout->addWidget(scene_box_);
     layout->addWidget(grasp_box_);
@@ -489,6 +543,7 @@ public:
     }
     for (auto *btn : {
       serve_mouth_, locate_head_, retract_mouth_,
+      pour_ab_, pour_ba_,
       move_fwd_, move_bwd_, move_left_, move_right_, move_target_,
       run_, return_, stop_,
       voice_listen_, voice_cont_, vision_gesture_, vision_face_,
@@ -609,6 +664,14 @@ public:
     connect(retract_mouth_, &QPushButton::clicked, this, [this]() {
       send(retract_mouth_client_);
     });
+    connect(pour_tilt_spin_, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double) {
+      apply_pour_params();
+    });
+    connect(pour_radial_spin_, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double) {
+      apply_pour_params();
+    });
+    connect(pour_ab_, &QPushButton::clicked, this, [this]() { start_pour(pour_ab_client_); });
+    connect(pour_ba_, &QPushButton::clicked, this, [this]() { start_pour(pour_ba_client_); });
     connect(voice_listen_, &QPushButton::clicked, this, [this]() {
       if (!pending_) send(voice_listen_client_);
     });
@@ -715,6 +778,10 @@ public:
       serve_mouth_->setEnabled(can_table_task && serve_mouth_client_ && serve_mouth_client_->service_is_ready());
       retract_mouth_->setEnabled(can_move && retract_mouth_client_ && retract_mouth_client_->service_is_ready());
       set_button_base_style(retract_mouth_, holding_at_mouth_ ? colored_btn_style("#e65100") : QString());
+      pour_tilt_spin_->setEnabled(editable && !holding_at_mouth_);
+      pour_radial_spin_->setEnabled(editable && !holding_at_mouth_);
+      pour_ab_->setEnabled(can_table_task && pour_ab_client_ && pour_ab_client_->service_is_ready());
+      pour_ba_->setEnabled(can_table_task && pour_ba_client_ && pour_ba_client_->service_is_ready());
       const bool voice_listen_ready = voice_listen_client_ && voice_listen_client_->service_is_ready();
       const bool voice_cont_ready = voice_cont_client_ && voice_cont_client_->service_is_ready();
       if (stop_only_) voice_box_->setVisible(voice_listen_ready || voice_cont_ready);
@@ -790,6 +857,8 @@ public:
     QObject::disconnect(mouth_y_spin_, nullptr, this, nullptr);
     QObject::disconnect(mouth_z_spin_, nullptr, this, nullptr);
     QObject::disconnect(mouth_dist_spin_, nullptr, this, nullptr);
+    QObject::disconnect(pour_tilt_spin_, nullptr, this, nullptr);
+    QObject::disconnect(pour_radial_spin_, nullptr, this, nullptr);
     QObject::disconnect(timer_, nullptr, this, nullptr);
     timer_->stop();
     executor_.remove_node(node_);
@@ -813,6 +882,7 @@ public:
       scan_box_->show();
       grasp_box_->show();
       mouth_box_->show();
+      pour_box_->show();
       move_box_->show();
       run_->show();
       return_->show();
@@ -944,7 +1014,7 @@ private:
   }
 
   void clear_scan_highlights() {
-    for (auto *box : {mouth_box_, move_box_, voice_box_, vision_box_, scene_box_}) {
+    for (auto *box : {mouth_box_, pour_box_, move_box_, voice_box_, vision_box_, scene_box_}) {
       set_style_if_changed(box, QString());
     }
     for (const auto &kv : btn_base_styles_) {
@@ -961,7 +1031,7 @@ private:
     bool flashing) {
     std::set<QGroupBox *> box_set(active_boxes.begin(), active_boxes.end());
     const QString box_css = scan_group_box_style(box_entered);
-    for (auto *box : {mouth_box_, move_box_, voice_box_, vision_box_, scene_box_}) {
+    for (auto *box : {mouth_box_, pour_box_, move_box_, voice_box_, vision_box_, scene_box_}) {
       set_style_if_changed(box, box_set.count(box) ? box_css : QString());
     }
     std::set<QPushButton *> group_btn_set(group_btns.begin(), group_btns.end());
@@ -1113,7 +1183,19 @@ private:
       groups.push_back(std::move(g));
     }
 
-    // 3. 夹杯与归位模块
+    // 3. 自动倒水模块
+    {
+      ScanGroup g;
+      g.id = "pour";
+      g.label = QString::fromUtf8("💧 自动倒水");
+      g.boxes = {pour_box_};
+      g.items.push_back({QString::fromUtf8("A → B 倒水"), [this]() { start_pour(pour_ab_client_); }, pour_ab_, false});
+      g.items.push_back({QString::fromUtf8("B → A 倒水"), [this]() { start_pour(pour_ba_client_); }, pour_ba_, false});
+      g.items.push_back(back_item());
+      groups.push_back(std::move(g));
+    }
+
+    // 4. 夹杯与归位模块
     {
       ScanGroup g;
       g.id = "cup_ops";
@@ -1697,6 +1779,51 @@ private:
     }
   }
 
+  void apply_pour_params(std::function<void()> on_applied = nullptr) {
+    if (!stop_only_ || !set_params_client_ || !set_params_client_->service_is_ready()) {
+      if (on_applied) on_applied();
+      return;
+    }
+    auto req = make_param_request();
+    auto add_double = [&](const std::string &name, double value) {
+      rcl_interfaces::msg::Parameter p;
+      p.name = name;
+      p.value.type = rcl_interfaces::msg::ParameterType::PARAMETER_DOUBLE;
+      p.value.double_value = value;
+      req->parameters.push_back(p);
+    };
+    add_double("pour_tilt_deg", pour_tilt_spin_->value());
+    add_double("pour_radial_offset_m", pour_radial_spin_->value() / 1000.0);
+    set_params_client_->async_send_request(req,
+      [this, cb = std::move(on_applied)](ParamClient::SharedFuture future) {
+        try {
+          auto resp = future.get();
+          for (const auto &r : resp->results) {
+            if (!r.successful) {
+              const QString reason = QString::fromStdString(r.reason);
+              result_->setText(QString::fromUtf8("倒水参数无效：") + reason);
+              local_error_ = true;
+              local_error_text_ = QString::fromUtf8("出错原因：倒水参数无效 - ") + reason;
+              refresh_error_banner(false);
+              return;
+            }
+          }
+          if (cb) cb();
+        } catch (const std::exception &e) {
+          result_->setText(QString::fromUtf8("倒水参数同步异常：") + e.what());
+        }
+      });
+  }
+
+  void start_pour(Client::SharedPtr client) {
+    if (!client) return;
+    if (stop_only_ && set_params_client_ && set_params_client_->service_is_ready()) {
+      apply_pour_params([this, client]() { send(client); });
+    } else {
+      send(client);
+    }
+  }
+
   void start_transfer() {
     if (stop_only_ && set_params_client_ && set_params_client_->service_is_ready()) {
       apply_grasp_params([this]() { send(run_client_); });
@@ -1974,6 +2101,58 @@ private:
         head_track_status_->setText(QString::fromUtf8("头部定位：手动/假人坐标（双相机真机支持腕部 3D 识别）"));
       }
     }
+    if (obj.value("pour_tilt_deg").isDouble() && !pour_tilt_spin_->hasFocus()) {
+      const double tilt = std::round(obj.value("pour_tilt_deg").toDouble());
+      if (std::abs(pour_tilt_spin_->value() - tilt) > 0.5) {
+        const QSignalBlocker blocker(pour_tilt_spin_);
+        pour_tilt_spin_->setValue(tilt);
+      }
+    }
+    if (obj.value("pour_radial_offset_m").isDouble() && !pour_radial_spin_->hasFocus()) {
+      const double radial_mm = std::round(obj.value("pour_radial_offset_m").toDouble() * 10000.0) / 10.0;
+      if (std::abs(pour_radial_spin_->value() - radial_mm) > 0.05) {
+        const QSignalBlocker blocker(pour_radial_spin_);
+        pour_radial_spin_->setValue(radial_mm);
+      }
+    }
+    if (obj.value("cup_pair").isObject()) {
+      const auto pair = obj.value("cup_pair").toObject();
+      const bool locked = pair.value("locked").toBool(false);
+      const bool four_ready = pair.value("four_tag_ready").toBool(false);
+      const bool ready = pair.value("ready").toBool(false);
+      const int tags = pair.value("marker_count").toInt(0);
+      const auto a_arr = pair.value("A_xy_m").toArray();
+      const auto b_arr = pair.value("B_xy_m").toArray();
+      if (locked && a_arr.size() == 2 && b_arr.size() == 2) {
+        const QString dir = pair.value("direction").toString();
+        pour_status_label_->setStyleSheet("color:#1565c0;font-size:11px;font-weight:bold;");
+        pour_status_label_->setText(QString::fromUtf8("执行中（%1）· A (%2, %3) · B (%4, %5) cm")
+          .arg(dir == "BA" ? QString::fromUtf8("B → A") : QString::fromUtf8("A → B"))
+          .arg(a_arr.at(0).toDouble() * 100.0, 0, 'f', 1)
+          .arg(a_arr.at(1).toDouble() * 100.0, 0, 'f', 1)
+          .arg(b_arr.at(0).toDouble() * 100.0, 0, 'f', 1)
+          .arg(b_arr.at(1).toDouble() * 100.0, 0, 'f', 1));
+      } else if (four_ready && a_arr.size() == 2 && b_arr.size() == 2) {
+        const double spread = pair.value("spread_mm").toDouble(0.0);
+        pour_status_label_->setStyleSheet("color:#2e7d32;font-size:11px;font-weight:bold;");
+        pour_status_label_->setText(QString::fromUtf8("双杯就绪（4 标记 · 波动 %1 mm）\nA (%2, %3) · B (%4, %5) cm")
+          .arg(spread, 0, 'f', 1)
+          .arg(a_arr.at(0).toDouble() * 100.0, 0, 'f', 1)
+          .arg(a_arr.at(1).toDouble() * 100.0, 0, 'f', 1)
+          .arg(b_arr.at(0).toDouble() * 100.0, 0, 'f', 1)
+          .arg(b_arr.at(1).toDouble() * 100.0, 0, 'f', 1));
+      } else if (ready) {
+        pour_status_label_->setStyleSheet("color:#e65100;font-size:11px;font-weight:bold;");
+        pour_status_label_->setText(QString::fromUtf8("双杯已识别（当前 %1 个标记，等待 4 标记稳定）").arg(tags));
+      } else {
+        const int cand = pair.value("candidate_count").toInt(0);
+        pour_status_label_->setStyleSheet("color:#555;font-size:11px;font-weight:bold;");
+        pour_status_label_->setText(QString::fromUtf8("等待顶视识别 A、B 两杯（候选 %1，标记 %2）").arg(cand).arg(tags));
+      }
+    } else if (!hardware_) {
+      pour_status_label_->setStyleSheet("color:#1565c0;font-size:11px;font-weight:bold;");
+      pour_status_label_->setText(QString::fromUtf8("仿真模式：A = 仿真杯子位 · B = 仿真托盘位（支持直接预演）"));
+    }
     backend_error_reason_ = obj.value("error_reason").toString().trimmed();
     const bool fresh = !mode_switching_ && (std::chrono::steady_clock::now() - last_state_ <= std::chrono::seconds(2));
     refresh_error_banner(fresh);
@@ -2055,6 +2234,8 @@ private:
       auto locate_head_client = stop_only_ ? node_->create_client<Trigger>(prefix + "/locate_head") : nullptr;
       auto serve_mouth_client = stop_only_ ? node_->create_client<Trigger>(prefix + "/serve_to_mouth") : nullptr;
       auto retract_mouth_client = stop_only_ ? node_->create_client<Trigger>(prefix + "/retract_from_mouth") : nullptr;
+      auto pour_ab_client = stop_only_ ? node_->create_client<Trigger>(prefix + "/pour_ab") : nullptr;
+      auto pour_ba_client = stop_only_ ? node_->create_client<Trigger>(prefix + "/pour_ba") : nullptr;
       auto voice_listen_client = stop_only_ ? node_->create_client<Trigger>(prefix + "/voice/listen") : nullptr;
       auto voice_cont_client = stop_only_ ? node_->create_client<Trigger>(prefix + "/voice/toggle_continuous") : nullptr;
       auto vision_gesture_client = stop_only_ ? node_->create_client<Trigger>(prefix + "/vision/toggle_gesture") : nullptr;
@@ -2112,6 +2293,8 @@ private:
       locate_head_client_ = locate_head_client;
       serve_mouth_client_ = serve_mouth_client;
       retract_mouth_client_ = retract_mouth_client;
+      pour_ab_client_ = pour_ab_client;
+      pour_ba_client_ = pour_ba_client;
       voice_listen_client_ = voice_listen_client;
       voice_cont_client_ = voice_cont_client;
       vision_gesture_client_ = vision_gesture_client;
@@ -2195,16 +2378,18 @@ private:
   QPushButton *stop_, *home_, *release_, *run_, *return_, *enable_, *disable_, *connect_hw_, *switch_sim_, *reset_scene_, *random_scene_;
   QPushButton *move_fwd_, *move_bwd_, *move_left_, *move_right_, *move_target_;
   QPushButton *serve_mouth_, *retract_mouth_, *locate_head_, *voice_listen_, *voice_cont_, *vision_gesture_, *vision_face_;
+  QPushButton *pour_ab_, *pour_ba_;
   QCheckBox *auto_locate_head_;
   QPushButton *scan_toggle_, *scan_slower_, *scan_faster_;
   QWidget *power_controls_, *scan_items_widget_;
-  QGroupBox *grasp_box_, *mode_controls_, *scene_box_, *move_box_, *mouth_box_, *voice_box_, *vision_box_, *scan_box_;
+  QGroupBox *grasp_box_, *mode_controls_, *scene_box_, *move_box_, *mouth_box_, *pour_box_, *voice_box_, *vision_box_, *scan_box_;
   QComboBox *pitch_mode_, *hw_camera_mode_;
   QDoubleSpinBox *pitch_spin_, *grasp_radial_spin_, *grasp_z_spin_, *place_z_spin_, *grasp_close_spin_, *speed_spin_;
   QDoubleSpinBox *cup_x_spin_, *cup_y_spin_, *tray_x_spin_, *tray_y_spin_;
   QDoubleSpinBox *move_step_spin_, *target_x_spin_, *target_y_spin_;
   QDoubleSpinBox *mouth_x_spin_, *mouth_y_spin_, *mouth_z_spin_, *mouth_dist_spin_;
-  QLabel *recommended_label_, *strategy_hint_, *error_box_, *voice_status_label_, *vision_status_label_, *head_track_status_;
+  QDoubleSpinBox *pour_tilt_spin_, *pour_radial_spin_;
+  QLabel *recommended_label_, *strategy_hint_, *error_box_, *voice_status_label_, *vision_status_label_, *head_track_status_, *pour_status_label_;
   QLabel *scan_interval_label_, *scan_banner_;
   std::vector<QLabel *> scan_tiles_;
   QLabel *title_, *namespace_label_, *hint_, *state_, *result_;
@@ -2215,6 +2400,7 @@ private:
   Client::SharedPtr enable_client_, disable_client_, connect_hw_dual_client_, connect_hw_overhead_client_, switch_sim_client_, random_scene_client_;
   Client::SharedPtr move_fwd_client_, move_bwd_client_, move_left_client_, move_right_client_, move_target_client_;
   Client::SharedPtr serve_mouth_client_, retract_mouth_client_, locate_head_client_, voice_listen_client_, voice_cont_client_;
+  Client::SharedPtr pour_ab_client_, pour_ba_client_;
   Client::SharedPtr vision_gesture_client_, vision_face_client_;
   ParamClient::SharedPtr set_params_client_;
   rclcpp::Subscription<rebotarm_msgs::msg::ArmStatus>::SharedPtr subscription_;

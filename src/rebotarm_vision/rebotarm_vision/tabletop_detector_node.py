@@ -14,6 +14,7 @@ from std_msgs.msg import String
 
 from .aruco_table_calibration import ArucoTableLayout, ArucoTableTracker, draw_aruco_overlay
 from .camera_selection import select_camera
+from .cup_pair import CupPairTracker, annotate_pair, relative_sensitivity_m
 from .latest_frame import LatestFrame
 from .tabletop_calibration import CameraIntrinsics, TabletopCalibration
 from .tabletop_detector import DEFAULT_TABLE_ROI, TabletopDetector, annotate
@@ -41,6 +42,8 @@ class TabletopDetectorNode(Node):
         self.declare_parameter("cup_rim_diameter_m", 0.075)
         self.declare_parameter("use_orange_cup_marker", False)
         self.declare_parameter("tray_rim_height_m", -1.0)
+        self.declare_parameter("cup_pair_mode", False)
+        self.declare_parameter("publish_cup_pair", False)
 
         device = self.get_parameter("camera_device").value
         if not device:
@@ -81,15 +84,30 @@ class TabletopDetectorNode(Node):
             use_orange_cup_marker=self.get_parameter("use_orange_cup_marker").value,
             exclude_robot_base=self.aruco_tracker is not None,
         )
+        self.pair = None
+        self.sidecar_pair = None
+        if self.get_parameter("cup_pair_mode").value:
+            if self.aruco_tracker is None:
+                raise ValueError("cup_pair_mode requires calibration_file and aruco_layout_file")
+            self.pair = CupPairTracker(self.detector.cup_rim_diameter_m)
+        elif self.get_parameter("publish_cup_pair").value and self.aruco_tracker is not None:
+            self.sidecar_pair = CupPairTracker(self.detector.cup_rim_diameter_m)
         self.reported_size_mismatch = False
         rate = self.get_parameter("rate_hz").value
         if not 1.0 <= rate <= 60.0:
             raise ValueError("rate_hz must be between 1 and 60")
         self.show_preview = self.get_parameter("show_preview").value
-        self.publisher = self.create_publisher(String, "tabletop/detections", 10)
+        # Keep pair observations away from the single-cup motion controller.
+        topic = "tabletop/cup_pair" if self.pair else "tabletop/detections"
+        self.publisher = self.create_publisher(String, topic, 10)
+        self.pair_publisher = (
+            self.create_publisher(String, "tabletop/cup_pair", 10) if self.sidecar_pair is not None else None
+        )
         preview_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
-        self.image_pub = self.create_publisher(Image, "tabletop/annotated_image", preview_qos)
+        preview = "tabletop/cup_pair_image" if self.pair else "tabletop/annotated_image"
+        self.image_pub = self.create_publisher(Image, preview, preview_qos)
         self._last_preview_pub_t = 0.0
+        self._last_sidecar_preview = None
 
         capture = cv2.VideoCapture(source, cv2.CAP_V4L2)
         if not capture.isOpened():
@@ -126,15 +144,29 @@ class TabletopDetectorNode(Node):
             return
         frame, stamp = item
         h, w = frame.shape[:2]
+        estimate = None
         aruco_live = False
+        sidecar_aruco_ok = False
         if self.aruco_tracker is not None and self.intrinsics is not None:
+            previous = self.aruco_tracker.last_estimate
             estimate = self.aruco_tracker.update(frame, self.intrinsics)
             if estimate is not None:
                 self.calibration = estimate.calibration
                 self.detector.calibration = estimate.calibration
                 self._update_roi_from_aruco(estimate.calibration, w, h)
-                aruco_live = True
-        detections = self.detector.detect(frame)
+                # The tracker can return its previous estimate during brief tag loss.
+                aruco_live = estimate is not previous
+                # In sidecar mode for the fixed overhead camera, tolerate <0.4s single-frame tag blinks
+                # while aruco_tracker holds the 4-tag pose so CupPairTracker does not constantly reset.
+                best_age = time.monotonic() - getattr(self.aruco_tracker, "_best_count_time", 0.0)
+                sidecar_aruco_ok = aruco_live or best_age < 0.40
+        sidecar_detections = []
+        if self.pair:
+            detections = self.detector.detect(frame, cup_pair_mode=True) if aruco_live else []
+        elif self.sidecar_pair is not None:
+            detections, sidecar_detections = self.detector.detect_with_pair(frame, want_pair=sidecar_aruco_ok)
+        else:
+            detections = self.detector.detect(frame)
         labels = tuple(d.label for d in detections)
         if labels != self.last_labels:
             self.get_logger().info(f"Detected: {', '.join(labels) or 'none'}")
@@ -144,6 +176,15 @@ class TabletopDetectorNode(Node):
             "image_size_px": [w, h],
             "detections": self._observations(detections, (w, h)),
         }
+        if self.pair:
+            payload["detections"] = self.pair.update(payload["detections"])
+            payload["pair_ready"] = bool(payload["detections"])
+            payload["pair_generation"] = self.pair.generation
+            payload["candidate_count"] = len(detections)
+            if payload["pair_ready"]:
+                payload["relative_sensitivity_m"] = relative_sensitivity_m(
+                    self.aruco_tracker.layout, estimate, payload["detections"], self.feature_heights["cup"],
+                )
         if self.aruco_tracker is not None and self.aruco_tracker.last_estimate is not None:
             est = self.aruco_tracker.last_estimate
             payload["aruco_pose"] = {
@@ -152,11 +193,38 @@ class TabletopDetectorNode(Node):
                 "reprojection_rms_px": round(est.reprojection_rms_px, 3),
             }
         self.publisher.publish(String(data=json.dumps(payload)))
+        sidecar_records = []
+        if self.sidecar_pair is not None:
+            sidecar_obs = self._observations(sidecar_detections, (w, h))
+            sidecar_records = self.sidecar_pair.update(sidecar_obs)
+            pair_payload = {
+                "stamp": {"sec": stamp.sec, "nanosec": stamp.nanosec},
+                "image_size_px": [w, h],
+                "detections": sidecar_records,
+                "pair_ready": bool(sidecar_records),
+                "pair_generation": self.sidecar_pair.generation,
+                "candidate_count": len(sidecar_detections),
+            }
+            if "aruco_pose" in payload:
+                pair_payload["aruco_pose"] = dict(payload["aruco_pose"], live=sidecar_aruco_ok)
+            self.pair_publisher.publish(String(data=json.dumps(pair_payload)))
         now_mono = time.monotonic()
+        if sidecar_records:
+            self._last_sidecar_preview = (now_mono, sidecar_detections, sidecar_records)
+        elif self._last_sidecar_preview is not None and (now_mono - self._last_sidecar_preview[0]) > 1.2:
+            self._last_sidecar_preview = None
         want_pub = self.image_pub.get_subscription_count() > 0 and (now_mono - self._last_preview_pub_t) >= 0.10
         need_image = self.show_preview or want_pub
         if need_image:
-            vis = annotate(frame, detections)
+            if self.pair:
+                vis = annotate_pair(frame, detections, payload["detections"])
+            elif sidecar_records:
+                vis = annotate_pair(frame, sidecar_detections, sidecar_records)
+            elif self._last_sidecar_preview is not None:
+                _, cached_dets, cached_recs = self._last_sidecar_preview
+                vis = annotate_pair(frame, cached_dets, cached_recs)
+            else:
+                vis = annotate(frame, detections)
             if self.aruco_tracker is not None:
                 vis = draw_aruco_overlay(vis, self.aruco_tracker.last_estimate, locked=aruco_live)
             if want_pub:

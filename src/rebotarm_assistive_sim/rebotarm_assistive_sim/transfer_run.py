@@ -56,6 +56,8 @@ from .physics import (
     CupTransfer,
     point_inside_tray,
 )
+from .pour_target import PairSnapshot, PairWindow, stamp_ns
+from .pouring import match_relocated_pair, plan_pour_layout, plan_relative_pour
 
 HARDWARE_POSITION_TOLERANCE = 0.045
 HOME_POSITION_TOLERANCE = 0.060
@@ -84,6 +86,12 @@ PHASE_LABELS = {
     "NearFaceRetract": "近脸安全限速后撤",
     "ReturnTransfer": "携杯返回桌面",
     "HeadObserve": "移动至头部观测位",
+    "Clearance": "抬升至安全倒水高度",
+    "Carry": "平稳移至目标杯上方",
+    "Tilt": "缓慢倾倒",
+    "Upright": "缓慢回正",
+    "Return": "携杯返回原位上方",
+    "Descend": "下降至放杯预备位",
 }
 
 HEAD_LOCK_TTL_SEC = 15.0
@@ -115,6 +123,9 @@ class TransferRun:
     error_reason = ""
     in_motion = False
     mouth_context = None
+    cup_pair_topic = ""
+    pour_tilt_deg = 95.0
+    pour_radial_offset_m = 0.0
 
     def __init__(self, node, urdf, use_feedback):
         self.node = node
@@ -133,6 +144,10 @@ class TransferRun:
         self.status = None
         self.objects = {}
         self.locked_objects = None
+        self.pair_window = PairWindow(window_ns=1_000_000_000)
+        self.locked_pair = None
+        self.last_pair_info = None
+        self._pair_display_cache = None
         self._last_ibvs_tangential_m = 0.0
         self.last_detection_stamp = -1
         self.wrist_cup = None
@@ -154,6 +169,9 @@ class TransferRun:
         self._recommend_cache = None
         node.declare_parameter("hardware_joint_states_topic", "/rebotarm/joint_states")
         node.declare_parameter("vision_topic", "")
+        node.declare_parameter("cup_pair_topic", "")
+        node.declare_parameter("pour_tilt_deg", 95.0)
+        node.declare_parameter("pour_radial_offset_m", 0.0)
         node.declare_parameter("wrist_vision_topic", "")
         node.declare_parameter("wrist_ibvs_calibration_file", "")
         node.declare_parameter("wrist_ibvs_steep_calibration_file", "")
@@ -172,6 +190,13 @@ class TransferRun:
         node.declare_parameter("driver_node", "/reBotArmController")
         self.execute = node.get_parameter("execute_hardware").value
         self.vision_topic = node.get_parameter("vision_topic").value
+        self.cup_pair_topic = node.get_parameter("cup_pair_topic").value
+        self.pour_tilt_deg = float(node.get_parameter("pour_tilt_deg").value)
+        if not math.isfinite(self.pour_tilt_deg) or not 45.0 <= self.pour_tilt_deg <= 105.0:
+            raise ValueError("pour_tilt_deg must be in [45, 105]")
+        self.pour_radial_offset_m = float(node.get_parameter("pour_radial_offset_m").value)
+        if not math.isfinite(self.pour_radial_offset_m) or not -0.06 <= self.pour_radial_offset_m <= 0.06:
+            raise ValueError("pour_radial_offset_m must be in [-0.06, 0.06]")
         self.wrist_vision_topic = node.get_parameter("wrist_vision_topic").value
         self.grasp_pitch_deg = float(node.get_parameter("grasp_pitch_deg").value)
         if self.grasp_pitch_deg != 0.0 and not MIN_GRASP_PITCH_DEG <= self.grasp_pitch_deg <= MAX_GRASP_PITCH_DEG:
@@ -249,11 +274,14 @@ class TransferRun:
         if self.vision_topic:
             node.create_subscription(String, self.vision_topic, self._detections, qos_profile_sensor_data,
                                      callback_group=self.group)
+        if self.cup_pair_topic:
+            node.create_subscription(String, self.cup_pair_topic, self._cup_pair, qos_profile_sensor_data,
+                                     callback_group=self.group)
         if self.wrist_vision_topic:
             node.create_subscription(String, self.wrist_vision_topic, self._wrist_detections, qos_profile_sensor_data,
                                      callback_group=self.group)
         if self.execute:
-            if not use_feedback or not self.vision_topic or node.hardware_stop_client is None:
+            if not use_feedback or not (self.vision_topic or self.cup_pair_topic) or node.hardware_stop_client is None:
                 raise ValueError("Physical execution requires hardware feedback, calibrated detections and software stop")
             self.arm = ActionClient(node, FollowJointTrajectory, prefix + "/follow_joint_trajectory",
                                     callback_group=self.group)
@@ -311,6 +339,16 @@ class TransferRun:
                 val = float(value)
                 if not math.isfinite(val) or not 0.0 <= val <= 0.025:
                     return SetParametersResult(successful=False, reason="grasp_close_margin_m 须在 0~0.025 m 之间")
+                updates[name] = val
+            elif name == "pour_tilt_deg":
+                val = float(value)
+                if not math.isfinite(val) or not 45.0 <= val <= 105.0:
+                    return SetParametersResult(successful=False, reason="pour_tilt_deg 须在 45~105° 之间")
+                updates[name] = val
+            elif name == "pour_radial_offset_m":
+                val = float(value)
+                if not math.isfinite(val) or not -0.06 <= val <= 0.06:
+                    return SetParametersResult(successful=False, reason="pour_radial_offset_m 须在 -60~+60 mm 之间")
                 updates[name] = val
             elif name in ("allow_soft_cup_grasp", "auto_home_after_transfer", "auto_locate_head_before_serve"):
                 updates[name] = bool(value)
@@ -477,6 +515,152 @@ class TransferRun:
                 self.objects.update({label: (captured, xy) for label, xy in coordinates.items()})
         except (KeyError, ValueError, TypeError, OverflowError):
             return
+
+    def _cup_pair(self, msg):
+        try:
+            data = json.loads(msg.data)
+            now_ns = self.node.get_clock().now().nanoseconds
+        except (ValueError, TypeError):
+            return
+        with self.vision_lock:
+            self.pair_window.observe(data, now_ns)
+            aruco = data.get("aruco_pose") or {}
+            marker_ids = aruco.get("marker_ids") or []
+            cups = {}
+            for rec in data.get("detections") or []:
+                cid = rec.get("cup_id")
+                if cid in ("A", "B") and rec.get("base_frame") == "base_link":
+                    xyz = rec.get("base_xyz_m") or []
+                    if len(xyz) >= 2 and all(math.isfinite(float(v)) for v in xyz[:2]):
+                        cups[cid] = (float(xyz[0]), float(xyz[1]))
+            self.last_pair_info = {
+                "stamp_ns": stamp_ns(data) if isinstance(data.get("stamp"), dict) else 0,
+                "pair_ready": bool(data.get("pair_ready")),
+                "candidate_count": int(data.get("candidate_count", 0)),
+                "aruco_live": bool(aruco.get("live")),
+                "marker_count": len({int(m) for m in marker_ids}) if isinstance(marker_ids, list) else 0,
+                "cups": cups,
+            }
+
+    def live_pair_status(self):
+        with self.vision_lock:
+            if self.locked_pair is not None:
+                return {
+                    "locked": True,
+                    "ready": True,
+                    "four_tag_ready": True,
+                    "direction": self.locked_pair["direction"],
+                    "A_xy_m": list(self.locked_pair["A"]),
+                    "B_xy_m": list(self.locked_pair["B"]),
+                }
+            info = dict(self.last_pair_info) if self.last_pair_info else {}
+            now_ns = self.node.get_clock().now().nanoseconds
+            try:
+                snap = self.pair_window.snapshot(now_ns)
+            except ValueError:
+                snap = None
+        if snap is not None:
+            result = {
+                "locked": False,
+                "ready": True,
+                "four_tag_ready": bool(snap.four_tag_ready()),
+                "marker_count": int(snap.marker_count),
+                "spread_mm": round(snap.spread_m * 1000.0, 2),
+                "A_xy_m": [round(float(v), 4) for v in snap.centers[0]],
+                "B_xy_m": [round(float(v), 4) for v in snap.centers[1]],
+            }
+            with self.vision_lock:
+                self._pair_display_cache = (time.monotonic(), result)
+            return result
+        with self.vision_lock:
+            cached = self._pair_display_cache
+        if cached is not None and (time.monotonic() - cached[0]) <= 1.5:
+            return dict(cached[1])
+        cups = info.get("cups") or {}
+        return {
+            "locked": False,
+            "ready": False,
+            "four_tag_ready": False,
+            "marker_count": int(info.get("marker_count", 0)),
+            "candidate_count": int(info.get("candidate_count", 0)),
+            "aruco_live": bool(info.get("aruco_live", False)),
+            "A_xy_m": [round(v, 4) for v in cups["A"]] if "A" in cups else None,
+            "B_xy_m": [round(v, 4) for v in cups["B"]] if "B" in cups else None,
+        }
+
+    def _fresh_pair(self, *, after_ns=None, require_four_tags=True):
+        with self.vision_lock:
+            now_ns = self.node.get_clock().now().nanoseconds
+            try:
+                pair = self.pair_window.snapshot(now_ns, after_ns=after_ns)
+            except ValueError as exc:
+                raise RuntimeError("等待顶视相机稳定识别 A、B 两个杯子（需 1.0 秒内连续 3 帧有效观测）") from exc
+        if require_four_tags and not pair.four_tag_ready():
+            raise RuntimeError(
+                f"倒水前需 4 个 ArUco 标记同时在线且相对波动 <= 5 mm"
+                f"（当前 {pair.marker_count} 个标记，波动 {pair.spread_m * 1000:.1f} mm）"
+            )
+        return pair
+
+    def _wait_fresh_pair(self, *, after_ns=None, require_four_tags=True, timeout=2.5):
+        deadline = time.monotonic() + float(timeout)
+        last_error = None
+        while True:
+            self._check_stop()
+            if self.execute:
+                self._hardware_ready()
+            try:
+                return self._fresh_pair(after_ns=after_ns, require_four_tags=require_four_tags)
+            except RuntimeError as exc:
+                last_error = exc
+            if time.monotonic() >= deadline:
+                raise RuntimeError(str(last_error))
+            time.sleep(0.03)
+
+    def _pair_after_home(self, *, require_four_tags=True):
+        settled = self.node.get_clock().now().nanoseconds
+        try:
+            return self._wait_fresh_pair(after_ns=settled, require_four_tags=require_four_tags, timeout=4.0)
+        except RuntimeError as exc:
+            raise RuntimeError(f"回正后未收到稳定的双杯定位：{exc}") from exc
+
+    def _check_pair_unchanged(self, source_xy, receiver_xy, direction, *, max_shift_m=0.015):
+        pair = self._wait_fresh_pair(require_four_tags=True, timeout=2.5)
+        live = pair.resolve(direction)
+        src_shift = float(np.linalg.norm(live.source - np.asarray(source_xy, dtype=float)))
+        dst_shift = float(np.linalg.norm(live.receiver - np.asarray(receiver_xy, dtype=float)))
+        if src_shift > max_shift_m or dst_shift > max_shift_m:
+            raise RuntimeError(
+                f"规划期间检测到杯子位置变化（源杯 {src_shift * 1000:.1f} mm，目标杯 {dst_shift * 1000:.1f} mm），已停止启动"
+            )
+
+    def _verify_pour_return(self, expected_source, expected_receiver, direction):
+        finished = self.node.get_clock().now().nanoseconds
+        deadline = time.monotonic() + 4.0
+        last_pair = None
+        while time.monotonic() < deadline:
+            self._check_stop()
+            self._hardware_ready()
+            try:
+                pair = self._fresh_pair(after_ns=finished, require_four_tags=False)
+            except RuntimeError:
+                time.sleep(0.03)
+                continue
+            last_pair = pair
+            live = pair.resolve(direction)
+            src_err = float(np.linalg.norm(live.source - np.asarray(expected_source, dtype=float)))
+            dst_err = float(np.linalg.norm(live.receiver - np.asarray(expected_receiver, dtype=float)))
+            if src_err <= 0.038 and dst_err <= 0.025:
+                return
+            time.sleep(0.03)
+        if last_pair is None:
+            raise RuntimeError("俯视相机未确认倒水后两个杯子均已稳妥停放桌面")
+        live = last_pair.resolve(direction)
+        src_err = float(np.linalg.norm(live.source - np.asarray(expected_source, dtype=float))) * 1000.0
+        dst_err = float(np.linalg.norm(live.receiver - np.asarray(expected_receiver, dtype=float))) * 1000.0
+        raise RuntimeError(
+            f"俯视相机检测到倒水后杯位偏移较大（源杯偏差 {src_err:.1f} mm，目标杯偏差 {dst_err:.1f} mm）"
+        )
 
     def clear_head_lock(self):
         with self.vision_lock:
@@ -824,7 +1008,7 @@ class TransferRun:
 
     def start(self, positions, *, home_only=False, target_xy=None, relative_delta=None, task_label="",
               serve_mouth_xyz=None, mouth_safety_dist_m=DEFAULT_MOUTH_SAFETY_DIST_M, retract_mouth=False,
-              locate_head=False):
+              locate_head=False, pour_direction=None):
         with self.lock:
             if self.node.safety_latched:
                 raise RuntimeError("已触发软件急停锁止，请先点击「解除软件锁止」")
@@ -836,7 +1020,36 @@ class TransferRun:
                 raise RuntimeError("正在等待 MoveIt 2 规划服务就绪")
             if self.mouth_context is not None and not retract_mouth and not home_only:
                 raise RuntimeError("杯子当前正保持在嘴边，请先点击「安全缩回」放回杯子")
-            if not home_only and not retract_mouth and not locate_head and serve_mouth_xyz is None:
+            if pour_direction is not None:
+                if pour_direction not in ("AB", "BA"):
+                    raise RuntimeError(f"无效的倒水方向：{pour_direction}（仅支持 AB 或 BA）")
+                if self.execute:
+                    if not self.cup_pair_topic:
+                        raise RuntimeError("真机倒水需要启用双杯视觉模式 (cup_pair_mode:=true)")
+                    if self.wrist_ibvs is None:
+                        raise RuntimeError("真机倒水需要 25° 腕部相机 IBVS 标定文件")
+                    pair_now = self._fresh_pair(require_four_tags=True)
+                    target_now = pair_now.resolve(pour_direction)
+                    CupTransfer(
+                        self.urdf, target_now.source, target_now.receiver,
+                        target=target_now.source, local_plan=False, moveit_home=True,
+                        place_on_tray=False, receiver_xy=target_now.receiver,
+                    )
+                elif self.cup_pair_topic:
+                    pair_now = self._fresh_pair(require_four_tags=False)
+                    target_now = pair_now.resolve(pour_direction)
+                    CupTransfer(
+                        self.urdf, target_now.source, target_now.receiver,
+                        target=target_now.source, local_plan=False, moveit_home=True,
+                        place_on_tray=False, receiver_xy=target_now.receiver,
+                    )
+                else:
+                    src, dst = positions if pour_direction == "AB" else (positions[1], positions[0])
+                    CupTransfer(
+                        self.urdf, src, dst, target=src, local_plan=False, moveit_home=True,
+                        place_on_tray=False, receiver_xy=dst,
+                    )
+            elif not home_only and not retract_mouth and not locate_head and serve_mouth_xyz is None:
                 need_tray = (target_xy is None and relative_delta is None)
                 if self.vision_topic:
                     pick_now, tray_now = self._fresh_objects(require_tray=need_tray, target_xy=target_xy)
@@ -854,6 +1067,8 @@ class TransferRun:
                 self.stage = "正在规划安全缩回与放回路径"
             elif locate_head:
                 self.stage = "正在移动至腕部头部观测位"
+            elif pour_direction is not None:
+                self.stage = f"正在检查倒水（{pour_direction[0]} → {pour_direction[1]}）回正与前置条件"
             else:
                 self.stage = "正在检查回正路径"
             self.message = ""
@@ -865,14 +1080,14 @@ class TransferRun:
             self.thread = threading.Thread(
                 target=self._run,
                 args=(positions, home_only, target_xy, relative_delta, task_label,
-                      serve_mouth_xyz, mouth_safety_dist_m, retract_mouth, locate_head),
+                      serve_mouth_xyz, mouth_safety_dist_m, retract_mouth, locate_head, pour_direction),
                 daemon=True,
             )
             self.thread.start()
 
     def _run(self, positions, home_only, target_xy=None, relative_delta=None, task_label="",
              serve_mouth_xyz=None, mouth_safety_dist_m=DEFAULT_MOUTH_SAFETY_DIST_M, retract_mouth=False,
-             locate_head=False):
+             locate_head=False, pour_direction=None):
         try:
             if retract_mouth:
                 if self.mouth_context is None:
@@ -903,6 +1118,8 @@ class TransferRun:
                     self.message = "机械臂已归位，六轴在零位容差内"
             elif serve_mouth_xyz is not None:
                 self._serve_to_mouth(positions, serve_mouth_xyz, mouth_safety_dist_m)
+            elif pour_direction is not None:
+                self._pour(positions, pour_direction, task_label=task_label)
             else:
                 self._transfer(
                     positions, target_xy=target_xy, relative_delta=relative_delta, task_label=task_label,
@@ -930,6 +1147,7 @@ class TransferRun:
                 self.segment = None
                 self.stage = ""
                 self.locked_objects = None
+                self.locked_pair = None
                 self.in_motion = False
 
     def _home_sim(self, positions):
@@ -956,14 +1174,14 @@ class TransferRun:
         if not sim.result.startswith("Success:"):
             raise RuntimeError(sim.result)
 
-    def _home(self, sim, *, table_only=False, cup_on_tray=False, cup_xy=None, check_tray=True):
+    def _home(self, sim, *, table_only=False, cup_on_tray=False, cup_xy=None, check_tray=True, check_objects=True):
         self._hardware_start_ready()
         actual, opening = self._live_joints()
         home = self.planner.plan_home(
             sim, actual, float(np.clip(opening, 0.0, 0.05)),
             table_only=table_only, cup_on_tray=cup_on_tray, cup_xy=cup_xy,
         )
-        if not table_only and not cup_on_tray and cup_xy is None:
+        if check_objects and not table_only and not cup_on_tray and cup_xy is None:
             self._check_objects_unchanged(sim.pick, sim.tray, check_tray=check_tray)
         self._hardware_ready(idle=True)
         self.stage = "正在低速回正"
@@ -1430,12 +1648,12 @@ class TransferRun:
         suffix = "并已自动回正" if self.auto_home_after_transfer else ""
         self.message = f"已安全缩回并将杯子放回原位 ({settled_xy[0] * 100:.1f}, {settled_xy[1] * 100:.1f}) cm{suffix}"
 
-    def _sweep_table_check(self, pick, tray, steps):
+    def _sweep_table_check(self, pick, tray, steps, *, receiver_xy=None):
         # Fast kinematic collision sweep against table in MuJoCo (~30 ms instead of 22 s dynamics freeze);
-        # MoveIt already validated full link, tray, and attached-cup collision geometry.
+        # MoveIt already validated full link, tray/receiver, and attached-cup collision geometry.
         sim_table = CupTransfer(
             self.urdf, pick, tray, local_plan=False, moveit_home=True,
-            table_only=True, allow_pick_on_tray=True,
+            table_only=True, allow_pick_on_tray=True, receiver_xy=receiver_xy,
         )
         sweep_data = sim_table.data
         for step in steps:
@@ -1819,6 +2037,668 @@ class TransferRun:
         )
         suffix = f"并已自动回正，{place_desc}" if self.auto_home_after_transfer else f"，{place_desc}"
         self.message = f"{prefix}双相机精对中 + {effective_pitch:.0f}° ({strategy}) 执行完毕{suffix}"
+
+    def _relocate_cup_for_pour_sim(self, move, other_xy, cup_label, *, stage_prefix=""):
+        """Move one cup into the pouring zone in simulation while treating the other cup as an obstacle."""
+        sim = CupTransfer(
+            self.urdf, move.from_xy, other_xy, target=move.to_xy, local_plan=False,
+            moveit_home=True, place_on_tray=False, receiver_xy=other_xy,
+        )
+        cur = self.node.sim
+        raw_start = cur.data.qpos[cur.arm_qpos].copy()
+        if np.max(np.abs(raw_start - HOME)) > HOME_POSITION_TOLERANCE:
+            self._home_sim((move.from_xy, other_xy))
+            cur = self.node.sim
+            raw_start = cur.data.qpos[cur.arm_qpos].copy()
+        start = self.planner.bounded_start(sim, raw_start)
+        opening = float(np.clip(cur.data.qpos[cur.finger_qpos[0]], 0.0, 0.05))
+        self.stage = f"{stage_prefix}自动调整杯子 {cup_label}（{move.reason}，{move.pitch_deg:.0f}° 抓取）"
+        steps = self.planner.plan_from_pregrasp(
+            sim, start, None,
+            grasp_z_offset_m=self.grasp_z_offset_m,
+            place_z_offset_m=self.place_z_offset_m,
+            grasp_radial_offset_m=self.grasp_radial_offset_m,
+            place_center_xy=move.to_xy,
+            radial_pitch_deg=move.pitch_deg,
+            from_home=True,
+            actual_opening=opening,
+            auto_radial_compensation=False,
+            place_on_tray=False,
+            preview_pour=False,
+        )
+        home_step = self.planner.plan_home(
+            sim, steps[-1].phase.path[-1], OPEN, cup_on_tray=False, cup_xy=move.to_xy,
+        )
+        steps = [*steps, home_step]
+        sim.phases = tuple(step.phase for step in steps)
+        sim.reset()
+        self.stage = f"{stage_prefix}自动调整杯子 {cup_label}：MuJoCo 碰撞预检"
+        max_ticks = math.ceil(sum(step.phase.seconds for step in steps) / DT) + 2 * len(steps)
+        for tick in range(max_ticks):
+            if tick % 25 == 0:
+                self._check_stop()
+            sim.step()
+            if sim.result:
+                break
+        if not sim.result or not sim.result.startswith("Success:"):
+            raise RuntimeError(sim.result or f"自动调整杯子 {cup_label} 仿真碰撞预检未完成")
+        sim.reset()
+        with self.lock:
+            self._check_stop()
+            self.node.sim = sim
+            self.node.geometry = self.node._scene_geometries()
+            self.stage = f"{stage_prefix}调整杯子 {cup_label}：{PHASE_LABELS.get(sim.phase, sim.phase)}"
+            self.node.active = True
+        while not sim.result:
+            self._check_stop()
+            self.stage = f"{stage_prefix}调整杯子 {cup_label}：{PHASE_LABELS.get(sim.phase, sim.phase)}"
+            time.sleep(0.02)
+        if not sim.result.startswith("Success:"):
+            raise RuntimeError(sim.result)
+
+    def _relocate_cup_for_pour_hardware(self, move, other_xy, cup_label, *,
+                                        start, opening, actual_start=None,
+                                        check_home_pair=None, stage_prefix=""):
+        """Relocate one cup on real hardware into the pouring zone, then home to clear overhead view."""
+        pitch = float(move.pitch_deg)
+        use_steep = pitch > SIDE_PUSH_MAX_PITCH_DEG
+        cal = self.wrist_ibvs_steep if (use_steep and pitch <= 48.0) else (None if use_steep else self.wrist_ibvs)
+        self.locked_objects = {"cup": move.from_xy}
+        refined_pick = move.from_xy
+        orientation = None
+        world_view_offset = (0.0, 0.0)
+        obs_height = 0.175
+        from_home = True
+        steep_aligned = False
+
+        if cal is not None:
+            obs_height = float(cal.obs_height_m)
+            try:
+                refined_pick, orientation, world_view_offset = self._align_cup_with_wrist_ibvs(
+                    move.from_xy, other_xy, cup_label,
+                    start=start, opening=opening, actual_start=actual_start,
+                    include_open=True, check_home_pair=check_home_pair,
+                    cal=cal, allow_neighbor_fallback=True,
+                    stage_prefix=f"{stage_prefix}调整杯子 {cup_label}（{move.reason}）：",
+                )
+                from_home = False
+                steep_aligned = bool(use_steep and abs(pitch - float(cal.obs_pitch_deg)) <= 5.0)
+            except (ValueError, RuntimeError) as exc:
+                if not use_steep:
+                    # During relocation of two very close/collinear cups, wrist view can be
+                    # contaminated by the neighboring cup; fall back to 4-tag overhead pick.
+                    self.node.get_logger().warning(
+                        f"[Pour Relocate/{cup_label}] 25-deg wrist IBVS failed ({exc}); "
+                        f"falling back to {pitch:.0f} deg 4-tag overhead relocation"
+                    )
+                else:
+                    # For steep (>35 deg) relocation where 45 deg obs pose is out of reach, fall back to overhead pick.
+                    self.node.get_logger().warning(
+                        f"[Pour Relocate/{cup_label}] Steep wrist IBVS unavailable ({exc}); "
+                        f"falling back to {pitch:.0f} deg overhead relocation"
+                    )
+                actual_now, _ = self._live_joints()
+                if np.max(np.abs(actual_now - HOME)) > HOME_POSITION_TOLERANCE:
+                    sim_h = CupTransfer(
+                        self.urdf, move.from_xy, other_xy, target=move.from_xy,
+                        local_plan=False, moveit_home=True, place_on_tray=False, receiver_xy=other_xy,
+                    )
+                    self._home(sim_h, check_objects=False)
+                refined_pick = move.from_xy
+                orientation = None
+                world_view_offset = (0.0, 0.0)
+                from_home = True
+                steep_aligned = False
+
+        sim_reloc = CupTransfer(
+            self.urdf, refined_pick, other_xy, target=move.to_xy,
+            local_plan=False, moveit_home=True, place_on_tray=False, receiver_xy=other_xy,
+        )
+        actual_q, actual_open = self._live_joints()
+        bounded_q = self.planner.bounded_start(sim_reloc, actual_q)
+        self.stage = (
+            f"{stage_prefix}规划杯子 {cup_label} 自动移位路径 "
+            f"({pitch:.0f}° -> X={move.to_xy[0]*100:.0f}, Y={move.to_xy[1]*100:+.0f} cm)"
+        )
+        steps = self.planner.plan_from_pregrasp(
+            sim_reloc, bounded_q, orientation,
+            view_offset_xy=world_view_offset,
+            obs_height_m=obs_height,
+            grasp_z_offset_m=self.grasp_z_offset_m,
+            place_z_offset_m=self.place_z_offset_m,
+            grasp_radial_offset_m=self.grasp_radial_offset_m,
+            place_center_xy=move.to_xy,
+            radial_pitch_deg=pitch,
+            from_home=from_home,
+            actual_opening=float(np.clip(actual_open, 0.0, 0.05)),
+            actual_start=actual_q if from_home else None,
+            auto_radial_compensation=True,
+            auto_radial_offset=not steep_aligned,
+            place_on_tray=False,
+            preview_pour=False,
+        )
+        self._sweep_table_check(refined_pick, move.to_xy, steps, receiver_xy=other_xy)
+        for step in steps:
+            self._check_stop()
+            self._hardware_ready()
+            self.stage = f"{stage_prefix}调整杯子 {cup_label}：{PHASE_LABELS.get(step.phase.name, step.phase.name)}"
+            if step.trajectory is None:
+                self._gripper(step.phase.name)
+            else:
+                self._arm_step(None, step)
+        self.stage = f"{stage_prefix}杯子 {cup_label} 移位完成，正在回正复核双杯位置"
+        sim_home = CupTransfer(
+            self.urdf, move.to_xy, other_xy, target=move.to_xy,
+            local_plan=False, moveit_home=True, place_on_tray=False, receiver_xy=other_xy,
+        )
+        self._home(sim_home, cup_on_tray=False, cup_xy=move.to_xy, check_objects=False)
+
+    def _pour(self, positions, direction, *, task_label=""):
+        label = task_label or f"倒水 {direction[0]} → {direction[1]}"
+        prefix = f"{label} · "
+        src_label, dst_label = direction[0], direction[1]
+        if self.execute:
+            self._check_gripper_opening()
+            pair0 = self._wait_fresh_pair(require_four_tags=True, timeout=2.5)
+            t0 = pair0.resolve(direction)
+            sim0 = CupTransfer(
+                self.urdf, t0.source, t0.receiver, target=t0.source,
+                local_plan=False, moveit_home=True, place_on_tray=False, receiver_xy=t0.receiver,
+            )
+            self._home(sim0, check_objects=False)
+            self.stage = f"{prefix}正在读取回正后的双杯观测和关节反馈"
+            pair = self._pair_after_home(require_four_tags=True)
+            t_init = pair.resolve(direction)
+            cur_src = (float(t_init.source[0]), float(t_init.source[1]))
+            cur_dst = (float(t_init.receiver[0]), float(t_init.receiver[1]))
+            eff_direction = direction
+            reloc_count = 0
+
+            self.stage = f"{prefix}正在检查双杯位置与倒水可行性"
+            layout = plan_pour_layout(
+                self.urdf, cur_src, cur_dst,
+                grasp_z_offset_m=self.grasp_z_offset_m,
+                place_z_offset_m=self.place_z_offset_m,
+                grasp_radial_offset_m=self.grasp_radial_offset_m,
+                pour_tilt_deg=self.pour_tilt_deg,
+                pour_radial_offset_m=self.pour_radial_offset_m,
+                auto_radial_compensation=True,
+                check_wrist_obs=True,
+                wrist_view_offset_xy=self.wrist_ibvs.view_offset_xy_m,
+                wrist_obs_height_m=self.wrist_ibvs.obs_height_m,
+                source_label=src_label,
+                receiver_label=dst_label,
+            )
+            for reloc_idx in range(2):
+                if layout.ready:
+                    break
+                move = layout.moves[0]
+                move_label = src_label if move.role == "source" else dst_label
+                other_xy = cur_dst if move.role == "source" else cur_src
+                self.node.get_logger().info(
+                    f"[Pour Layout/{direction}] step {reloc_idx + 1}: relocating {move.role} ({move_label}) "
+                    f"({move.from_xy[0]*100:.1f}, {move.from_xy[1]*100:+.1f}) -> "
+                    f"({move.to_xy[0]*100:.1f}, {move.to_xy[1]*100:+.1f}) cm at {move.pitch_deg:.0f} deg ({move.reason})"
+                )
+                actual, opening = self._live_joints()
+                if np.max(np.abs(actual - HOME)) > HOME_POSITION_TOLERANCE:
+                    raise RuntimeError("真机六轴未保持在初始零位")
+                sim_start = CupTransfer(
+                    self.urdf, move.from_xy, other_xy, target=move.to_xy,
+                    local_plan=False, moveit_home=True, place_on_tray=False, receiver_xy=other_xy,
+                )
+                start_q = self.planner.bounded_start(sim_start, actual)
+                self._relocate_cup_for_pour_hardware(
+                    move, other_xy, move_label,
+                    start=start_q, opening=float(np.clip(opening, 0.0, 0.05)),
+                    actual_start=actual,
+                    check_home_pair=(cur_src, cur_dst, eff_direction),
+                    stage_prefix=prefix,
+                )
+                reloc_count += 1
+                exp_src = move.to_xy if move.role == "source" else cur_src
+                exp_dst = move.to_xy if move.role == "receiver" else cur_dst
+                pair = self._pair_after_home(require_four_tags=True)
+                cur_src, cur_dst, eff_direction = match_relocated_pair(
+                    pair, exp_src, exp_dst, moved_role=move.role,
+                )
+                self.node.get_logger().info(
+                    f"[Pour Layout/{direction}] post-relocate verified: src=({cur_src[0]*100:.1f}, {cur_src[1]*100:+.1f}) cm, "
+                    f"dst=({cur_dst[0]*100:.1f}, {cur_dst[1]*100:+.1f}) cm, eff_direction={eff_direction}"
+                )
+                layout = plan_pour_layout(
+                    self.urdf, cur_src, cur_dst,
+                    grasp_z_offset_m=self.grasp_z_offset_m,
+                    place_z_offset_m=self.place_z_offset_m,
+                    grasp_radial_offset_m=self.grasp_radial_offset_m,
+                    pour_tilt_deg=self.pour_tilt_deg,
+                    pour_radial_offset_m=self.pour_radial_offset_m,
+                    auto_radial_compensation=True,
+                    check_wrist_obs=True,
+                    wrist_view_offset_xy=self.wrist_ibvs.view_offset_xy_m,
+                    wrist_obs_height_m=self.wrist_ibvs.obs_height_m,
+                    source_label=src_label,
+                    receiver_label=dst_label,
+                )
+            if not layout.ready:
+                raise RuntimeError("自动调整杯位后仍未达到可倒水布局，请手动微调杯子位置")
+
+            actual, opening = self._live_joints()
+            if np.max(np.abs(actual - HOME)) > HOME_POSITION_TOLERANCE:
+                raise RuntimeError("真机六轴未保持在初始零位")
+            sim = CupTransfer(
+                self.urdf, cur_src, cur_dst, target=cur_src,
+                local_plan=False, moveit_home=True, place_on_tray=False, receiver_xy=cur_dst,
+            )
+            start = self.planner.bounded_start(sim, actual)
+            self._pour_with_wrist_ibvs(
+                sim, start, float(np.clip(opening, 0.0, 0.05)), pair, eff_direction,
+                task_label=label, actual_start=actual,
+                display_labels=(src_label, dst_label), relocated_count=reloc_count,
+            )
+            return
+
+        if self.cup_pair_topic:
+            pair = self._fresh_pair(require_four_tags=False)
+            t_sim = pair.resolve(direction)
+            src = (float(t_sim.source[0]), float(t_sim.source[1]))
+            dst = (float(t_sim.receiver[0]), float(t_sim.receiver[1]))
+        else:
+            src, dst = positions if direction == "AB" else (positions[1], positions[0])
+        self.stage = f"{prefix}正在检查双杯位置与倒水可行性"
+        layout = plan_pour_layout(
+            self.urdf, src, dst,
+            grasp_z_offset_m=self.grasp_z_offset_m,
+            place_z_offset_m=self.place_z_offset_m,
+            grasp_radial_offset_m=self.grasp_radial_offset_m,
+            pour_tilt_deg=self.pour_tilt_deg,
+            pour_radial_offset_m=self.pour_radial_offset_m,
+            auto_radial_compensation=False,
+            check_wrist_obs=False,
+            source_label=src_label,
+            receiver_label=dst_label,
+        )
+        reloc_count = 0
+        for move in layout.moves:
+            move_label = src_label if move.role == "source" else dst_label
+            other_xy = dst if move.role == "source" else src
+            self._relocate_cup_for_pour_sim(move, other_xy, move_label, stage_prefix=prefix)
+            if move.role == "source":
+                src = move.to_xy
+            else:
+                dst = move.to_xy
+            reloc_count += 1
+        sim = CupTransfer(
+            self.urdf, src, dst, target=src, local_plan=False, moveit_home=True,
+            place_on_tray=False, receiver_xy=dst,
+        )
+        if self.use_feedback:
+            start, opening = self._live_joints()
+        else:
+            cur = self.node.sim
+            raw_start = cur.data.qpos[cur.arm_qpos].copy()
+            if np.max(np.abs(raw_start - HOME)) > HOME_POSITION_TOLERANCE:
+                self._home_sim(positions)
+                cur = self.node.sim
+                raw_start = cur.data.qpos[cur.arm_qpos].copy()
+            start = self.planner.bounded_start(sim, raw_start)
+            opening = float(np.clip(cur.data.qpos[cur.finger_qpos[0]], 0.0, 0.05))
+        self.stage = f"{prefix}规划仿真倒水路径 (25° 水平侧推)"
+        steps = self.planner.plan_from_pregrasp(
+            sim, start, None,
+            grasp_z_offset_m=self.grasp_z_offset_m,
+            place_z_offset_m=self.place_z_offset_m,
+            grasp_radial_offset_m=self.grasp_radial_offset_m,
+            place_center_xy=src,
+            radial_pitch_deg=25.0,
+            from_home=True,
+            actual_opening=float(np.clip(opening, 0.0, 0.05)),
+            auto_radial_compensation=False,
+            place_on_tray=False,
+            preview_pour=True,
+            pour_tilt_deg=self.pour_tilt_deg,
+        )
+        if self.auto_home_after_transfer:
+            home_step = self.planner.plan_home(
+                sim, steps[-1].phase.path[-1], OPEN, cup_on_tray=False, cup_xy=src,
+            )
+            steps = [*steps, home_step]
+        sim.phases = tuple(step.phase for step in steps)
+        sim.reset()
+        self.stage = f"{prefix}正在进行 MuJoCo 物理碰撞预检"
+        max_ticks = math.ceil(sum(step.phase.seconds for step in steps) / DT) + 2 * len(steps)
+        for tick in range(max_ticks):
+            if tick % 25 == 0:
+                self._check_stop()
+            sim.step()
+            if sim.result:
+                break
+        if not sim.result or not sim.result.startswith("Success:"):
+            raise RuntimeError(sim.result or "MuJoCo 倒水轨迹预检未完成")
+        sim.reset()
+        with self.lock:
+            self._check_stop()
+            self.node.sim = sim
+            self.node.geometry = self.node._scene_geometries()
+            self.stage = f"{prefix}仿真执行中：{PHASE_LABELS.get(sim.phase, sim.phase)}"
+            self.node.active = True
+        while not sim.result:
+            self._check_stop()
+            self.stage = f"{prefix}仿真执行中：{PHASE_LABELS.get(sim.phase, sim.phase)}"
+            time.sleep(0.02)
+        if not sim.result.startswith("Success:"):
+            raise RuntimeError(sim.result)
+        adj_note = f"（已自动调整 {reloc_count} 次杯位）" if reloc_count else ""
+        self.message = f"{label} 仿真倒水执行完毕{adj_note}"
+
+    def _align_cup_with_wrist_ibvs(self, target_xy, other_xy, cup_label, *,
+                                   start, opening, actual_start=None,
+                                   include_open=True, check_home_pair=None, cal=None,
+                                   allow_neighbor_fallback=False, stage_prefix=""):
+        """Move to 25-deg or 45-deg observation pose behind target_xy and converge with verified Wrist IBVS."""
+        cal = self.wrist_ibvs if cal is None else cal
+        if cal is None:
+            raise RuntimeError("真机倒水需要 25° 腕部相机 IBVS 标定文件")
+        obs_pitch = float(cal.obs_pitch_deg)
+        obs_height = float(cal.obs_height_m)
+        use_steep_ibvs = obs_pitch > SIDE_PUSH_MAX_PITCH_DEG
+        sim_obs = CupTransfer(
+            self.urdf, target_xy, other_xy, target=target_xy,
+            local_plan=False, moveit_home=True, place_on_tray=False, receiver_xy=other_xy,
+        )
+        self.stage = f"{stage_prefix}规划 {obs_pitch:.0f}° 腕部观测路径"
+        pregrasp_steps, orientation, yaw_rad, world_view_offset = self.planner.plan_pregrasp(
+            sim_obs, start, opening, actual_start=actual_start,
+            view_offset_xy=cal.view_offset_xy_m, obs_height_m=obs_height,
+            radial_pitch_deg=obs_pitch, include_open=include_open,
+        )
+        c, s = math.cos(yaw_rad), math.sin(yaw_rad)
+        rot2d = np.array([[c, -s], [s, c]], dtype=np.float64)
+        if check_home_pair is not None:
+            self._check_pair_unchanged(*check_home_pair)
+            self._hardware_ready(idle=True)
+            actual, _ = self._live_joints()
+            if (np.max(np.abs(actual - start)) > HOME_POSITION_TOLERANCE
+                    or np.max(np.abs(actual - HOME)) > HOME_POSITION_TOLERANCE):
+                raise RuntimeError("真机在预抓取规划期间离开了初始零位")
+        else:
+            self._hardware_ready(idle=True)
+
+        self.stage = f"{stage_prefix}移动至杯子 {cup_label} 侧后方观测位"
+        for step in pregrasp_steps:
+            self._check_stop()
+            self._hardware_ready()
+            if step.trajectory is None:
+                self._gripper(step.phase.name)
+            else:
+                self._arm_step(None, step)
+
+        current_pick = np.asarray(target_xy, dtype=np.float64)
+        overhead_arr = np.asarray(target_xy, dtype=np.float64)
+        other_arr = np.asarray(other_xy, dtype=np.float64)
+        best_pick = current_pick.copy()
+        best_err_px = None
+        prev_err_px = None
+        prev_step_m = 0.0
+        ibvs_valid = False
+        max_initial_raw_m = max(cal.max_total_correction_m * 1.4, 0.075)
+        max_iters = max(int(cal.max_iterations), 7)
+        stop_tol_px = max(float(cal.stop_tolerance_px), 6.5)
+        for iteration in range(1, max_iters + 1):
+            self.stage = f"{stage_prefix}杯子 {cup_label} 腕部视觉伺服对中 ({iteration}/{max_iters})"
+            time.sleep(0.15)
+            after_ns = self.node.get_clock().now().nanoseconds
+            observed_px = self._fresh_wrist_cup(after_ns=after_ns, cal=cal)
+            if observed_px is None:
+                if best_err_px is not None and best_err_px <= 20.0:
+                    current_pick = best_pick.copy()
+                    break
+                raise RuntimeError(f"腕部相机未检测到杯子 {cup_label}，已中止倒水")
+            raw_delta_xy, err_px = cal.compute_correction(observed_px, gain=1.0, max_step_m=10.0)
+            raw_dist_m = float(np.linalg.norm(raw_delta_xy))
+            if best_err_px is not None and err_px > max(28.0, best_err_px * 2.5):
+                # Sudden large jump after converging (e.g. close collinear orange cups merging in wrist view).
+                self.node.get_logger().warning(
+                    f"[Pour IBVS/{cup_label}] iter {iteration}: sudden jump {best_err_px:.1f} -> {err_px:.1f} px "
+                    f"(likely neighboring cup distraction); keeping best aligned center"
+                )
+                current_pick = best_pick.copy()
+                break
+            if iteration == 1 and raw_dist_m > max_initial_raw_m:
+                raise RuntimeError(
+                    f"杯子 {cup_label} 腕部首次偏差过大 ({raw_dist_m * 1000:.1f} mm > "
+                    f"{max_initial_raw_m * 1000:.1f} mm)，已中止倒水"
+                )
+            if prev_err_px is not None and prev_step_m >= 0.012:
+                expected_drop_px = prev_step_m * 2200.0
+                actual_drop_px = prev_err_px - err_px
+                if actual_drop_px < 0.25 * expected_drop_px and err_px > stop_tol_px * 2.5:
+                    if best_err_px is not None and best_err_px <= 18.0:
+                        current_pick = best_pick.copy()
+                        break
+                    raise RuntimeError(
+                        f"杯子 {cup_label} 腕部伺服未收敛（误差 {prev_err_px:.1f} -> {err_px:.1f} px），已中止倒水"
+                    )
+            local_delta_xy, err_px = cal.compute_correction(observed_px)
+            delta_xy = rot2d @ local_delta_xy
+            self.node.get_logger().info(
+                f"[Pour IBVS/{cup_label}] iter {iteration}: err={err_px:.1f} px, "
+                f"dXY=({delta_xy[0]*1000:+.1f}, {delta_xy[1]*1000:+.1f}) mm"
+            )
+            ibvs_valid = True
+            if best_err_px is None or err_px < best_err_px:
+                best_err_px = err_px
+                best_pick = current_pick.copy()
+            if err_px <= stop_tol_px:
+                # Apply the tiny residual (<~1.6 mm) open-loop so we save 2-3 slow mechanical nudges.
+                residual_world = rot2d @ raw_delta_xy
+                if float(np.linalg.norm(residual_world)) <= 0.003:
+                    cand_final = current_pick + residual_world
+                    if (
+                        float(np.linalg.norm(cand_final - overhead_arr)) <= cal.max_total_correction_m
+                        and float(np.linalg.norm(cand_final - other_arr)) >= CUP_RIM_RADIUS * 2 + 0.004
+                    ):
+                        current_pick = cand_final
+                self.node.get_logger().info(f"[Pour IBVS/{cup_label}] converged at {err_px:.1f} px")
+                break
+            candidate_pick = current_pick + delta_xy
+            dist_other = float(np.linalg.norm(candidate_pick - other_arr))
+            if dist_other < CUP_RIM_RADIUS * 2 + 0.004:
+                self.node.get_logger().warning(
+                    f"[Pour IBVS/{cup_label}] iter {iteration}: candidate shift moves within "
+                    f"{dist_other * 1000:.1f} mm of neighboring cup; keeping best center"
+                )
+                current_pick = best_pick.copy()
+                if allow_neighbor_fallback and best_err_px > 24.0:
+                    current_pick = overhead_arr.copy()
+                break
+            total_shift = float(np.linalg.norm(candidate_pick - overhead_arr))
+            if total_shift > cal.max_total_correction_m:
+                if best_err_px is not None and best_err_px <= 20.0:
+                    current_pick = best_pick.copy()
+                    break
+                raise RuntimeError(
+                    f"杯子 {cup_label} 腕部伺服累计修正 {total_shift * 1000:.1f} mm "
+                    f"超出安全上限 {cal.max_total_correction_m * 1000:.1f} mm"
+                )
+            try:
+                sim_shift = CupTransfer(
+                    self.urdf, candidate_pick, other_xy, target=candidate_pick,
+                    local_plan=False, moveit_home=True, table_only=True,
+                    place_on_tray=False, receiver_xy=other_xy,
+                )
+            except ValueError as exc:
+                self.node.get_logger().warning(
+                    f"[Pour IBVS/{cup_label}] iter {iteration}: candidate shift outside safe layout ({exc}); "
+                    f"keeping best center"
+                )
+                current_pick = best_pick.copy()
+                break
+            actual_q, _ = self._live_joints()
+            try:
+                shift_step = self.planner.plan_ibvs_shift(
+                    sim_shift, actual_q, candidate_pick, orientation, jaw=OPEN,
+                    view_offset_xy=world_view_offset, obs_height_m=obs_height,
+                )
+            except (ValueError, RuntimeError) as exc:
+                rem_local, _ = cal.compute_correction(observed_px, gain=1.0, max_step_m=cal.max_step_m)
+                rem_world = rot2d @ rem_local
+                rem_cand = current_pick + rem_world
+                if float(np.linalg.norm(rem_cand - overhead_arr)) <= cal.max_total_correction_m:
+                    current_pick = rem_cand
+                else:
+                    current_pick = candidate_pick
+                self.node.get_logger().warning(
+                    f"[Pour IBVS/{cup_label}] iter {iteration} hit observation reach limit ({exc}); "
+                    f"applying residual camera offset open-loop"
+                )
+                break
+            self._arm_step(None, shift_step, measured_start=actual_q)
+            prev_err_px = err_px
+            prev_step_m = float(np.linalg.norm(delta_xy))
+            current_pick = candidate_pick
+
+        if not ibvs_valid:
+            raise RuntimeError(f"腕部相机未完成杯子 {cup_label} 对中，已中止倒水")
+
+        diff_vec = current_pick - overhead_arr
+        diff_m = float(np.linalg.norm(diff_vec))
+        local_raw = rot2d.T @ diff_vec
+        self.node.get_logger().info(
+            f"[Pour Cross-Check/{cup_label}] Overhead=({target_xy[0]:.3f}, {target_xy[1]:.3f}), "
+            f"Wrist=({current_pick[0]:.3f}, {current_pick[1]:.3f}), diff={diff_m * 1000:.1f} mm "
+            f"(local r={local_raw[0] * 1000:+.1f} mm, t={local_raw[1] * 1000:+.1f} mm)"
+        )
+        max_diff_m = max(0.065, cal.max_total_correction_m + 0.005) if use_steep_ibvs else 0.055
+        if diff_m > max_diff_m:
+            raise RuntimeError(
+                f"杯子 {cup_label} 顶视与腕部交叉校验偏差过大 ({diff_m * 1000:.1f} mm > {max_diff_m * 1000:.0f} mm)，已中止倒水"
+            )
+        r_overhead = math.hypot(float(target_xy[0]), float(target_xy[1]))
+        if use_steep_ibvs:
+            clamped_r = float(np.clip(local_raw[0], -0.030, 0.035))
+        else:
+            min_r_clamp = -0.002 if r_overhead < 0.28 else -0.010
+            max_r_clamp = 0.004 if r_overhead > 0.42 else 0.010
+            clamped_r = float(np.clip(local_raw[0], min_r_clamp, max_r_clamp))
+        clamped_t = float(np.clip(local_raw[1], -0.028, 0.028))
+        self._last_ibvs_tangential_m = clamped_t
+        if abs(clamped_r - local_raw[0]) > 1e-4 or abs(clamped_t - local_raw[1]) > 1e-4:
+            self.node.get_logger().warning(
+                f"[Pour Cross-Check/{cup_label}] Clamped local wrist offset from "
+                f"(r={local_raw[0] * 1000:+.1f}, t={local_raw[1] * 1000:+.1f}) mm to "
+                f"(r={clamped_r * 1000:+.1f}, t={clamped_t * 1000:+.1f}) mm"
+            )
+            current_pick = overhead_arr + rot2d @ np.array([clamped_r, clamped_t], dtype=np.float64)
+        return (float(current_pick[0]), float(current_pick[1])), orientation, world_view_offset
+
+    def _pour_with_wrist_ibvs(self, sim, start, opening, pair, direction, *, task_label="", actual_start=None,
+                              display_labels=None, relocated_count=0):
+        """Hardware dry-pour using dual-cup 25-deg wrist IBVS (receiver first, then source)."""
+        prefix = f"{task_label} · " if task_label else ""
+        src_disp, dst_disp = display_labels if display_labels is not None else (direction[0], direction[1])
+        cal = self.wrist_ibvs
+        if cal is None:
+            raise RuntimeError("真机倒水需要 25° 腕部相机 IBVS 标定文件")
+        obs_pitch = float(cal.obs_pitch_deg)
+        obs_height = float(cal.obs_height_m)
+        effective_pitch = obs_pitch if self.grasp_pitch_deg == 0.0 else float(self.grasp_pitch_deg)
+        if effective_pitch > SIDE_PUSH_MAX_PITCH_DEG:
+            raise RuntimeError(
+                f"倒水动作需要 <= {SIDE_PUSH_MAX_PITCH_DEG:.0f}° 侧向抓取姿态（当前设定 {effective_pitch:.0f}°）"
+            )
+        t_init = pair.resolve(direction)
+        initial_source = (float(t_init.source[0]), float(t_init.source[1]))
+        initial_receiver = (float(t_init.receiver[0]), float(t_init.receiver[1]))
+        self.locked_objects = {"cup": initial_source}
+        self.locked_pair = {
+            "A": (float(pair.centers[0][0]), float(pair.centers[0][1])),
+            "B": (float(pair.centers[1][0]), float(pair.centers[1][1])),
+            "direction": direction,
+        }
+
+        # Stage 1: Wrist IBVS on receiver cup first (arm is empty and camera view is clear).
+        verified_receiver, _, _ = self._align_cup_with_wrist_ibvs(
+            initial_receiver, initial_source, dst_disp,
+            start=start, opening=opening, actual_start=actual_start,
+            include_open=True,
+            check_home_pair=(initial_source, initial_receiver, direction),
+            stage_prefix=f"{prefix}阶段一（定位目标杯 {dst_disp}）：",
+        )
+
+        # Stage 2: Transit directly to source cup and run Wrist IBVS so arm finishes at source pregrasp pose.
+        actual_q, _ = self._live_joints()
+        sim_to_src = CupTransfer(
+            self.urdf, initial_source, verified_receiver, target=initial_source,
+            local_plan=False, moveit_home=True, place_on_tray=False, receiver_xy=verified_receiver,
+        )
+        bounded_to_src = self.planner.bounded_start(sim_to_src, actual_q)
+        refined_source, orientation, world_view_offset = self._align_cup_with_wrist_ibvs(
+            initial_source, verified_receiver, src_disp,
+            start=bounded_to_src, opening=OPEN,
+            include_open=False,
+            stage_prefix=f"{prefix}阶段二（定位源杯 {src_disp}）：",
+        )
+
+        wrist_vec = np.asarray(verified_receiver) - np.asarray(refined_source)
+        ov_vec = np.asarray(initial_receiver) - np.asarray(initial_source)
+        self.node.get_logger().info(
+            f"[Pour Target/{direction}] dual-wrist source=({refined_source[0]*1000:.1f}, {refined_source[1]*1000:.1f}) mm, "
+            f"receiver=({verified_receiver[0]*1000:.1f}, {verified_receiver[1]*1000:.1f}) mm | "
+            f"wrist dst-src=({wrist_vec[0]*1000:+.1f}, {wrist_vec[1]*1000:+.1f}) mm vs "
+            f"overhead=({ov_vec[0]*1000:+.1f}, {ov_vec[1]*1000:+.1f}) mm | "
+            f"pour_radial_offset={self.pour_radial_offset_m*1000:+.1f} mm, tilt={self.pour_tilt_deg:.0f}°"
+        )
+        self.stage = f"{prefix}阶段三：规划 {effective_pitch:.0f}° 抓取、倾倒 ({self.pour_tilt_deg:.0f}°) 与放回路径"
+        self.locked_objects = {"cup": refined_source}
+        self.locked_pair = {
+            "A": refined_source if direction == "AB" else verified_receiver,
+            "B": verified_receiver if direction == "AB" else refined_source,
+            "direction": direction,
+        }
+        sim_fine = CupTransfer(
+            self.urdf, refined_source, verified_receiver, target=refined_source,
+            local_plan=False, moveit_home=True, place_on_tray=False, receiver_xy=verified_receiver,
+        )
+        actual_q, _ = self._live_joints()
+        bounded_q = self.planner.bounded_start(sim_fine, actual_q)
+        fine_steps = plan_relative_pour(
+            self.planner, self.urdf, pair, direction, bounded_q, orientation,
+            refined_source_xy=refined_source,
+            verified_receiver_xy=verified_receiver,
+            require_receiver_check=True,
+            view_offset_xy=world_view_offset,
+            obs_height_m=obs_height,
+            grasp_z_offset_m=self.grasp_z_offset_m,
+            place_z_offset_m=self.place_z_offset_m,
+            grasp_radial_offset_m=self.grasp_radial_offset_m,
+            radial_pitch_deg=effective_pitch,
+            auto_radial_offset=True,
+            pour_tilt_deg=self.pour_tilt_deg,
+            pour_radial_offset_m=self.pour_radial_offset_m,
+        )
+        self._sweep_table_check(refined_source, verified_receiver, fine_steps, receiver_xy=verified_receiver)
+
+        for step in fine_steps:
+            self._check_stop()
+            self._hardware_ready()
+            self.stage = f"{prefix}阶段三：{PHASE_LABELS.get(step.phase.name, step.phase.name)}"
+            if step.trajectory is None:
+                self._gripper(step.phase.name)
+            else:
+                self._arm_step(None, step)
+        if self.auto_home_after_transfer:
+            self.stage = f"{prefix}倒水完成，正在自动回正"
+            sim_home = CupTransfer(
+                self.urdf, refined_source, verified_receiver, target=refined_source,
+                local_plan=False, moveit_home=True, place_on_tray=False, receiver_xy=verified_receiver,
+            )
+            self._home(sim_home, cup_on_tray=False, cup_xy=refined_source, check_objects=False)
+        self.stage = f"{prefix}正在通过顶视相机确认双杯回位结果"
+        self._verify_pour_return(initial_source, initial_receiver, direction)
+        suffix = "并已自动回正，顶视相机确认双杯稳妥停放" if self.auto_home_after_transfer else "，顶视相机确认双杯稳妥停放"
+        adj_note = f"（已先自动调整 {relocated_count} 次杯位）" if relocated_count else ""
+        self.message = f"{prefix}双杯腕部精对中 + {self.pour_tilt_deg:.0f}° 倒水执行完毕{adj_note}{suffix}"
 
     def _check_gripper_opening(self):
         if not self.driver_parameters.service_is_ready():

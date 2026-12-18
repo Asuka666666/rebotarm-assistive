@@ -1,0 +1,83 @@
+Panels:
+  - Class: rviz_common/Displays
+    Name: Displays
+Visualization Manager:
+  Class: ""
+  Displays:
+    - Class: rviz_default_plugins/Grid
+      Name: Floor grid
+      Enabled: true
+      Alpha: 0.25
+      Cell Size: 0.1
+      Color: 152; 172; 194
+      Plane Cell Count: 18
+      Reference Frame: <Fixed Frame>
+      Offset:
+        X: 0
+        Y: 0
+        Z: -0.05
+    - Class: rviz_default_plugins/RobotModel
+      Name: MuJoCo simulation
+      TF Prefix: pour_sim
+      Enabled: true
+      Collision Enabled: false
+      Visual Enabled: true
+      Description Source: Topic
+      Description Topic:
+        Depth: 1
+        Reliability Policy: Reliable
+        Durability Policy: Transient Local
+        Value: /cup_pour/robot_description
+    - Class: rviz_default_plugins/MarkerArray
+      Name: Cup pair
+      Enabled: true
+      Topic:
+        Depth: 1
+        Reliability Policy: Reliable
+        Durability Policy: Volatile
+        Value: /cup_pour/scene
+    - Class: rviz_default_plugins/InteractiveMarkers
+      Enable Transparency: true
+      Enabled: true
+      Interactive Markers Namespace: /cup_pour/controls
+      Name: Pour direction
+      Show Axes: false
+      Show Descriptions: false
+      Show Visual Aids: false
+  Enabled: true
+  Global Options:
+    Background Color: 26; 36; 50
+    Fixed Frame: pour_sim/base_link
+    Frame Rate: 50
+  Name: root
+  Tools:
+    - Class: rviz_default_plugins/Interact
+      Hide Inactive Objects: false
+    - Class: rviz_default_plugins/MoveCamera
+    - Class: rviz_default_plugins/Select
+    - Class: rviz_default_plugins/FocusCamera
+  Value: true
+  Views:
+    Current:
+      Class: rviz_default_plugins/Orbit
+      Distance: 1.15
+      Focal Point:
+        X: 0.21
+        Y: 0
+        Z: 0.16
+      Name: Current View
+      Pitch: 0.65
+      Target Frame: <Fixed Frame>
+      Value: Orbit (rviz)
+      Yaw: 0.21
+    Saved:
+      - Class: rviz_default_plugins/TopDownOrtho
+        Angle: 1.5708
+        Name: Table overhead
+        Scale: 850
+        Target Frame: <Fixed Frame>
+        X: 0.21
+        Y: 0
+Window Geometry:
+  Height: 800
+  Width: 1250

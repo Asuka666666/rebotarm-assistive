@@ -56,6 +56,26 @@ ros2 run rebotarm_vision tabletop_detector_node --ros-args \
 
 预览中绿色标记杯口，蓝色标记托盘。按 `q` 或 `Esc` 退出，启动时添加 `-p show_preview:=false` 可关闭预览。ROS 2 话题 `/tabletop/detections` 每次输出源帧时间、图像尺寸和本帧目标，`center_px` 为像素中心，`bbox_px` 按 `[左, 上, 宽, 高]` 表示。检测器使用原始相机图像，输出像素坐标。换算到 `base_link` 需要镜头标定、相机相对桌面的位姿和目标高度。
 
+### 双杯定位（只读）
+
+在项目根目录运行。使用已标定的顶部相机和桌面 ArUco 标记，检测两个橙色杯口。默认杯高 104 mm、杯口外径 75 mm，可通过 `cup_rim_height_m` 和 `cup_rim_diameter_m` 修改。先关闭占用同一相机的预览和其他检测节点。
+
+```bash
+source /opt/ros/jazzy/setup.bash
+source install/cup_transfer/local_setup.bash
+ros2 run rebotarm_vision tabletop_detector_node --ros-args \
+  -p cup_pair_mode:=true \
+  -p camera_device:=/dev/v4l/by-id/usb-JoyandAI_JYU2C-2083_JYU2C-2083-2602021-video-index0 \
+  -p calibration_file:="$PWD/build/overhead-table-calibration-current.json" \
+  -p aruco_layout_file:="$PWD/build/aruco_table_layout.json"
+```
+
+双杯模式独立发布 `/tabletop/cup_pair`（JSON）和 `/tabletop/cup_pair_image`。原来的单杯搬运节点不会收到双杯数据。默认关闭双杯模式。
+
+首次按画面中两杯间隔较大的轴从左到右或从上到下编号 A、B，之后按位置匹配。只有实时标定有效、恰好两个杯口且连续三帧位置相对首帧偏差不超过 5 mm 时，才返回 `pair_ready=true` 和带 `cup_id`、`base_xyz_m` 的记录。坐标对应杯口中心，高度来自杯高参数。缺失或移动超限时清空结果，重新稳定后 `pair_generation` 递增。编号只在当前一段稳定观测中有效，无法区分遮挡期间互换的同款杯子。此模式不下发机械臂指令。
+
+稳定帧另含 `relative_sensitivity_m`。当至少四个标记可见时，程序逐个去掉一个标记并重新求解相机位姿，在杯口高度平面比较各次 B − A 与当前结果的差异，发布最大变化量（米）。标记不足或求解失败时为 `null`。该指标用于判断是否需要复核接收杯位置，不能当作实际测量误差上界。
+
 ### 标定到机械臂坐标
 
 固定相机后，标定一次相机和桌面。接着杯和托盘可以移动，检测发布的是各帧实际测到的位置。先关闭同一相机的其他预览。

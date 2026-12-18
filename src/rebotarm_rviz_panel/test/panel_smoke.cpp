@@ -47,9 +47,10 @@ int main(int argc, char **argv) {
     auto cup_mode_state = node->create_publisher<std_msgs::msg::String>(
       "/cup_transfer/mode_state", rclcpp::QoS(1).transient_local());
     bool home_received = false;
+    bool pour_ab_received = false, pour_ba_received = false;
     bool scan_serve_received = false, scan_stop_received = false, scan_release_received = false;
     bool scan_entered_group_ok = false, scan_back_to_groups_ok = false, scan_move_fwd_received = false;
-    double last_pitch_param = -1.0;
+    double last_pitch_param = -1.0, last_pour_tilt_param = -1.0, last_pour_radial_param = 999.0;
     int enable_requests = 0, disable_requests = 0;
     auto cup_params = node->create_service<rcl_interfaces::srv::SetParameters>(
       "/cup_transfer/physics/set_parameters",
@@ -57,6 +58,8 @@ int main(int argc, char **argv) {
           rcl_interfaces::srv::SetParameters::Response::SharedPtr resp) {
         for (const auto &p : req->parameters) {
           if (p.name == "grasp_pitch_deg") last_pitch_param = p.value.double_value;
+          if (p.name == "pour_tilt_deg") last_pour_tilt_param = p.value.double_value;
+          if (p.name == "pour_radial_offset_m") last_pour_radial_param = p.value.double_value;
           rcl_interfaces::msg::SetParametersResult r;
           r.successful = true;
           resp->results.push_back(r);
@@ -65,6 +68,16 @@ int main(int argc, char **argv) {
     auto cup_home = node->create_service<std_srvs::srv::Trigger>("/cup_transfer/home",
       [&](std_srvs::srv::Trigger::Request::SharedPtr, std_srvs::srv::Trigger::Response::SharedPtr response) {
         home_received = true;
+        response->success = true;
+      });
+    auto cup_pour_ab = node->create_service<std_srvs::srv::Trigger>("/cup_transfer/pour_ab",
+      [&](std_srvs::srv::Trigger::Request::SharedPtr, std_srvs::srv::Trigger::Response::SharedPtr response) {
+        pour_ab_received = true;
+        response->success = true;
+      });
+    auto cup_pour_ba = node->create_service<std_srvs::srv::Trigger>("/cup_transfer/pour_ba",
+      [&](std_srvs::srv::Trigger::Request::SharedPtr, std_srvs::srv::Trigger::Response::SharedPtr response) {
+        pour_ba_received = true;
         response->success = true;
       });
     auto cup_serve = node->create_service<std_srvs::srv::Trigger>("/cup_transfer/serve_to_mouth",
@@ -99,7 +112,7 @@ int main(int argc, char **argv) {
       });
     QPushButton *return_button = nullptr, *enable_button = nullptr, *disable_button = nullptr;
     QPushButton *vision_gesture_button = nullptr, *vision_face_button = nullptr, *scan_button = nullptr;
-    QPushButton *scan_faster_button = nullptr;
+    QPushButton *scan_faster_button = nullptr, *pour_ab_button = nullptr, *pour_ba_button = nullptr;
     for (auto *button : panel->findChildren<QPushButton *>()) {
       if (button->text() == QString::fromUtf8("归位")) return_button = button;
       if (button->text() == QString::fromUtf8("电机使能")) enable_button = button;
@@ -108,11 +121,14 @@ int main(int argc, char **argv) {
       if (button->text() == QString::fromUtf8("开启面部控制")) vision_face_button = button;
       if (button->text() == QString::fromUtf8("开启单开关扫描")) scan_button = button;
       if (button->text() == QString::fromUtf8("快")) scan_faster_button = button;
+      if (button->text() == QString::fromUtf8("A → B 倒水")) pour_ab_button = button;
+      if (button->text() == QString::fromUtf8("B → A 倒水")) pour_ba_button = button;
     }
     if (!return_button || !return_button->isVisible() || return_button->isEnabled() ||
       !enable_button || enable_button->isVisible() || !disable_button || disable_button->isVisible() ||
       !vision_gesture_button || !vision_face_button || !scan_button || !scan_button->isVisible() ||
-      !scan_faster_button) return 2;
+      !scan_faster_button || !pour_ab_button || !pour_ab_button->isVisible() ||
+      !pour_ba_button || !pour_ba_button->isVisible()) return 2;
     QComboBox *pitch_mode = nullptr;
     for (auto *combo : panel->findChildren<QComboBox *>()) {
       if (combo->count() >= 2 && combo->itemData(0).toString() == "auto") {
@@ -142,7 +158,7 @@ int main(int argc, char **argv) {
     cam_panel->show();
     cam_panel.reset();
     std_msgs::msg::String status_json;
-    status_json.data = R"({"session_id":"sim-1","hardware_mode":true,"grasp_pitch_mode":"auto","grasp_pitch_deg":0.0,"recommended_pitch_deg":55.0,"recommended_strategy":"斜上抓取","recommended_reason":"距底座 20 cm，25° 不可达，推荐 55° 斜上抓取","grasp_z_offset_m":0.045,"place_z_offset_m":0.053})";
+    status_json.data = R"({"session_id":"sim-1","hardware_mode":true,"grasp_pitch_mode":"auto","grasp_pitch_deg":0.0,"recommended_pitch_deg":55.0,"recommended_strategy":"斜上抓取","recommended_reason":"距底座 20 cm，25° 不可达，推荐 55° 斜上抓取","grasp_z_offset_m":0.045,"place_z_offset_m":0.053,"pour_tilt_deg":95.0,"pour_radial_offset_m":-0.018,"cup_pair":{"locked":false,"ready":true,"four_tag_ready":true,"marker_count":4,"spread_mm":0.8,"A_xy_m":[0.393,-0.064],"B_xy_m":[0.378,0.125]}})";
     cup_json_status->publish(status_json);
     int ticks = 0;
     int phase = 0;
@@ -197,9 +213,16 @@ int main(int argc, char **argv) {
         phase = 4;
         enable_button->click();
       }
-      if (phase == 4 && return_button->isEnabled()) {
+      if (phase == 4 && return_button->isEnabled() && pour_ab_button->isEnabled() &&
+          has_visible_label(QString::fromUtf8("双杯就绪（4 标记"))) {
         pitch_mode->setCurrentIndex(1);
         pitch_spin->setValue(60.0);
+        pour_ab_button->click();
+        phase = 41;
+      } else if (phase == 41 && pour_ab_received && pour_ba_button->isEnabled()) {
+        pour_ba_button->click();
+        phase = 42;
+      } else if (phase == 42 && pour_ba_received && return_button->isEnabled()) {
         phase = 5;
         return_button->click();
       }
@@ -273,7 +296,9 @@ int main(int argc, char **argv) {
     app.exec();
     panel.reset();
     rclcpp::shutdown();
-    return home_received && enable_requests == 2 && disable_requests == 1 && last_pitch_param == 60.0 &&
+    return home_received && pour_ab_received && pour_ba_received &&
+      std::abs(last_pour_tilt_param - 95.0) < 0.1 && std::abs(last_pour_radial_param + 0.018) < 1e-4 &&
+      enable_requests == 2 && disable_requests == 1 && last_pitch_param == 60.0 &&
       scan_entered_group_ok && scan_serve_received && scan_stop_received && scan_release_received &&
       scan_back_to_groups_ok && scan_move_fwd_received && mode_resync_ok ? 0 : 1;
   }

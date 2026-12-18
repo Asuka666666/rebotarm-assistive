@@ -319,6 +319,7 @@ class CupTransferSupervisor(Node):
                     f"wrist_ibvs_calibration_file:={PROJECT_DIR / 'build/wrist-ibvs-calibration.json'}",
                     "grasp_z_offset_m:=0.045",
                     "place_z_offset_m:=0.037",
+                    "pour_radial_offset_m:=-0.015",
                 ]
                 steep_cal = PROJECT_DIR / "build/wrist-ibvs-calibration-45.json"
                 if steep_cal.is_file():

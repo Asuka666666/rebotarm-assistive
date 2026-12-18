@@ -57,13 +57,13 @@ def _box(parent, name, position, half_size, **attributes):
     )
 
 
-def _add_cup(root, world, pick, support, base_z=0.0):
-    cup = ET.SubElement(world, "body", name="cup", pos=_xml_numbers((*pick, base_z + 0.0008)))
-    ET.SubElement(cup, "freejoint", name="cup_free")
+def _add_cup(root, world, pick, support, base_z=0.0, *, name="cup"):
+    cup = ET.SubElement(world, "body", name=name, pos=_xml_numbers((*pick, base_z + 0.0008)))
+    ET.SubElement(cup, "freejoint", name=f"{name}_free")
     base_mass = 0.018
     half_base = CUP_BASE_THICKNESS / 2
     ET.SubElement(
-        cup, "geom", name="cup_base", type="cylinder", pos=_xml_numbers((0, 0, half_base)),
+        cup, "geom", name=f"{name}_base", type="cylinder", pos=_xml_numbers((0, 0, half_base)),
         size=_xml_numbers((CUP_BOTTOM_RADIUS, half_base)), mass=str(base_mass), **support,
     )
     # Each wall panel is convex. Together the rotating panels leave the cup hollow.
@@ -80,19 +80,20 @@ def _add_cup(root, world, pick, support, base_z=0.0):
     for first in range(4):
         second = (first + 1) % 4
         faces.extend(((first, second, second + 4), (first, second + 4, first + 4)))
-    ET.SubElement(
-        root.find("asset"), "mesh", name="cup_panel", vertex=_xml_numbers(vertices),
-        face=" ".join(str(index) for triangle in faces for index in triangle),
-    )
+    if root.find("asset/mesh[@name='cup_panel']") is None:
+        ET.SubElement(
+            root.find("asset"), "mesh", name="cup_panel", vertex=_xml_numbers(vertices),
+            face=" ".join(str(index) for triangle in faces for index in triangle),
+        )
     wall_mass = (CUP_MASS - base_mass) / sides
     for index in range(sides):
         ET.SubElement(
-            cup, "geom", name=f"cup_wall_{index:02d}", type="mesh", mesh="cup_panel",
+            cup, "geom", name=f"{name}_wall_{index:02d}", type="mesh", mesh="cup_panel",
             euler=_xml_numbers((0, 0, index * math.tau / sides)), mass=str(wall_mass), **support,
         )
 
 
-def _add_scene(root, pick, tray, cup_base_z=0.0):
+def _add_scene(root, pick, tray, cup_base_z=0.0, *, receiver_xy=None):
     world = root.find("worldbody")
     support = {"friction": "0.75 0.012 0.001", "condim": "4"}
     half_thickness = TABLE_THICKNESS / 2
@@ -105,6 +106,10 @@ def _add_scene(root, pick, tray, cup_base_z=0.0):
         pos=_xml_numbers((*TABLE_XY, CAMERA_HEIGHT)), quat="1 0 0 0",
         fovy=str(CAMERA_VERTICAL_FOV),
     )
+    if receiver_xy is not None:
+        _add_cup(root, world, pick, support)
+        _add_cup(root, world, receiver_xy, support, name="receiver")
+        return
     tray_body = ET.SubElement(world, "body", name="tray", pos=_xml_numbers((*tray, 0)))
     _box(tray_body, "tray_floor", (0, 0, TRAY_FLOOR / 2), (*TRAY_HALF, TRAY_FLOOR / 2), **support)
     for sign, side in ((1, "positive"), (-1, "negative")):
@@ -120,7 +125,7 @@ def _add_scene(root, pick, tray, cup_base_z=0.0):
     _add_cup(root, world, pick, support, base_z=cup_base_z)
 
 
-def _dm_model(urdf_path, pick, tray, cup_base_z=0.0):
+def _dm_model(urdf_path, pick, tray, cup_base_z=0.0, *, receiver_xy=None):
     urdf = ET.parse(urdf_path).getroot()
     description_root = urdf_path.parents[3]
 
@@ -180,7 +185,10 @@ def _dm_model(urdf_path, pick, tray, cup_base_z=0.0):
         ET.SubElement(contact, "exclude", body1=first, body2=second)
     end = root.find(".//body[@name='end_link']")
     ET.SubElement(end, "site", name="grasp_center", pos="-0.016 0 0", size="0.003")
-    _add_scene(root, pick, tray, cup_base_z=cup_base_z)
+    if receiver_xy is None:
+        _add_scene(root, pick, tray, cup_base_z=cup_base_z)
+    else:
+        _add_scene(root, pick, tray, receiver_xy=receiver_xy)
     return mujoco.MjModel.from_xml_string(ET.tostring(root, encoding="unicode"))
 
 
@@ -202,11 +210,13 @@ def point_inside_tray(xy, tray, *, margin=0.004):
 
 class CupTransfer:
     def __init__(self, urdf_path: Path, pick, tray, *, local_plan=True, moveit_home=False, table_only=False,
-                 target=None, place_on_tray=None, allow_pick_on_tray=False, hold_at_end=False):
+                 target=None, place_on_tray=None, allow_pick_on_tray=False, hold_at_end=False, receiver_xy=None):
         self.pick = np.array(pick, dtype=float)
         self.tray = np.array(tray, dtype=float)
         self.target = self.tray.copy() if target is None else np.array(target, dtype=float)
-        self.pick_on_tray = bool(allow_pick_on_tray and point_inside_tray(self.pick, self.tray, margin=0.002))
+        self.pick_on_tray = bool(
+            receiver_xy is None and allow_pick_on_tray and point_inside_tray(self.pick, self.tray, margin=0.002)
+        )
         if place_on_tray is None:
             self.place_on_tray = bool(target is None or point_inside_tray(self.target, self.tray, margin=0.004))
         else:
@@ -214,8 +224,9 @@ class CupTransfer:
         self.table_only = bool(table_only)
         self.hold_at_end = bool(hold_at_end)
         self.holding_at_mouth = False
+        self.receiver_xy = None if receiver_xy is None else np.array(receiver_xy, dtype=float)
         self._check_layout()
-        self.model = _dm_model(urdf_path, self.pick, self.tray,
+        self.model = _dm_model(urdf_path, self.pick, self.tray, receiver_xy=self.receiver_xy,
                                cup_base_z=TRAY_FLOOR if self.pick_on_tray else 0.0)
         if table_only:
             # Keep cup & tray supported by the table (bit 1) so the cup never falls through the floor
@@ -223,7 +234,7 @@ class CupTransfer:
             table_id = self.model.geom("table").id
             self.model.geom_contype[table_id] = 3
             self.model.geom_conaffinity[table_id] = 3
-            props = [i for i in range(self.model.ngeom) if self.model.geom(i).name.startswith(("cup_", "tray_"))]
+            props = [i for i in range(self.model.ngeom) if self.model.geom(i).name.startswith(("cup_", "tray_", "receiver_"))]
             self.model.geom_contype[props] = 2
             self.model.geom_conaffinity[props] = 2
         self.data = mujoco.MjData(self.model)
@@ -242,11 +253,19 @@ class CupTransfer:
             frozenset(self.model.body(name).id for name in ("link1", "link3")),
         )
         self.wrist_contact_bodies = frozenset(self.model.body(name).id for name in ("link4", "link6"))
-        self.tray_floor_id = self.model.geom("tray_floor").id
+        self.tray_floor_id = self.model.geom("tray_floor").id if receiver_xy is None else -1
         self.phases = self._plan() if local_plan else (Phase("Ready", 1.0, np.zeros((1, 6)), OPEN, OPEN),)
         self.reset()
 
     def _check_layout(self):
+        if self.receiver_xy is not None:
+            for xy in (self.pick, self.receiver_xy):
+                if (xy.shape != (2,) or not np.isfinite(xy).all()
+                        or np.any(np.abs(xy - TABLE_XY) + CUP_RIM_RADIUS > TABLE_HALF)):
+                    raise ValueError("Cup outside the table")
+            if np.linalg.norm(self.pick - self.receiver_xy) < CUP_RIM_RADIUS * 2 + 0.004:
+                raise ValueError("Cup rims too close together")
+            return
         # Use physical base support-footprint margins (cup bottom 2.5 cm; tray base minus rim flare)
         # so objects visibly inside the 60 cm tabletop are not rejected during IBVS refinement.
         cup_margin = (CUP_BOTTOM_RADIUS, CUP_BOTTOM_RADIUS)
@@ -458,6 +477,8 @@ class CupTransfer:
                 continue
             first, second = contact.geom1, contact.geom2
             bodies = {int(self.model.geom_bodyid[first]), int(self.model.geom_bodyid[second])}
+            if self.receiver_xy is not None and self.cup_id in bodies and self.model.body("receiver").id in bodies:
+                collision = "cup / receiver"
             if self.cup_id in bodies:
                 fingers.update(self.finger_ids & bodies)
                 on_tray |= self.tray_floor_id in (first, second)

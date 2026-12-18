@@ -37,7 +37,9 @@ def _render_synthetic_table(layout: ArucoTableLayout, intrinsics: CameraIntrinsi
     return canvas
 
 
-def test_aruco_tracker_recovers_pose_survives_camera_bump_and_occlusion(tmp_path):
+def test_aruco_tracker_recovers_pose_survives_camera_bump_and_occlusion(tmp_path, monkeypatch):
+    now = 10.0
+    monkeypatch.setattr("rebotarm_vision.aruco_table_calibration.time.monotonic", lambda: now)
     layout = ArucoTableLayout.default(size_m=0.045, table_z_m=0.0)
     layout_path = tmp_path / "layout.json"
     layout_path.write_text(json.dumps(layout.as_dict()), encoding="utf-8")
@@ -78,6 +80,9 @@ def test_aruco_tracker_recovers_pose_survives_camera_bump_and_occlusion(tmp_path
 
     # Simulate arm occluding 2 of the 4 markers
     frame3 = _render_synthetic_table(loaded, intrinsics, rvec2, tvec2, visible_ids={0, 2})
+    # A short drop holds the previous solution, which pair mode must not treat as live.
+    assert tracker.update(frame3, intrinsics) is est2
+    now += 1.6
     est3 = tracker.update(frame3, intrinsics)
     assert est3 is not None
     assert set(est3.marker_ids) == {0, 2}

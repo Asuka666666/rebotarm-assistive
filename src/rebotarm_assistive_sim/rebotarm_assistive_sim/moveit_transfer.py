@@ -21,6 +21,7 @@ from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
 from .physics import ARM_JOINTS, CLOSED, CUP_HEIGHT, CUP_RIM_RADIUS, FINGERS, GRASP_HEIGHT, OPEN, TRAY_FLOOR, Phase
 
 CUP_ID = "assistive_cup"
+RECEIVER_ID = "assistive_receiver"
 HEAD_ID = "assistive_head"
 NECK_ID = "assistive_neck"
 TOUCH_LINKS = ("finger_left_link", "finger_right_link", "end_link")
@@ -51,6 +52,7 @@ HOME_RECOVERY_DEPTHS = {
 }
 HOME_DEPTH_VARIATION = 0.0005  # m, variation between triangle contacts
 HOME_SAMPLE_STEP = 0.005  # rad
+POUR_SAMPLE_STEP = 0.020  # rad (~1.15 deg, ~1.5 mm at cup rim) for continuous pour collision checks
 HOME_SPEED = 0.10  # rad/s
 DEFAULT_RADIAL_PITCH_DEG = 25.0
 SIDE_PUSH_MAX_PITCH_DEG = 35.0
@@ -350,12 +352,20 @@ class MoveItTransfer:
 
     @staticmethod
     def _support(sim):
-        return [
+        objects = [
             _collision_object("assistive_" + geom.name, "base_link", SolidPrimitive.BOX,
                               2.0 * geom.size, sim.data.geom(i).xpos)
             for i in range(sim.model.ngeom)
             if (geom := sim.model.geom(i)).name == "table" or geom.name.startswith("tray_")
         ]
+        receiver = getattr(sim, "receiver_xy", None)
+        if receiver is not None:
+            # Only the source is ever attached or allowed to touch the gripper.
+            objects.append(_collision_object(
+                RECEIVER_ID, "base_link", SolidPrimitive.CYLINDER,
+                (CUP_HEIGHT, CUP_RIM_RADIUS), (*receiver, CUP_HEIGHT / 2),
+            ))
+        return objects
 
     @staticmethod
     def _allow_contacts(acm, pairs):
@@ -380,6 +390,32 @@ class MoveItTransfer:
         request.robot_state.joint_state = joint_state(q, jaw)
         return self.wait(self.validity.call_async(request), 4.0, "MoveIt state validity")
 
+    def _validate_states_batch(self, samples, jaw, *, batch_size=8):
+        """Validate a sequence of joint states, pipelining async MoveIt RPCs when live."""
+        # Fall back to direct _state_validity calls when mocked in unit tests.
+        if (
+            getattr(self, "validity", None) is None
+            or "_state_validity" in getattr(self, "__dict__", {})
+        ):
+            for sample in samples:
+                state = self._state_validity(sample, jaw)
+                if not state.valid:
+                    return state
+            return None
+        for idx in range(0, len(samples), batch_size):
+            chunk = samples[idx:idx + batch_size]
+            futures = []
+            for sample in chunk:
+                request = GetStateValidity.Request(group_name="arm")
+                request.robot_state.is_diff = True
+                request.robot_state.joint_state = joint_state(sample, jaw)
+                futures.append(self.validity.call_async(request))
+            for future in futures:
+                state = self.wait(future, 4.0, "MoveIt state validity")
+                if not state.valid:
+                    return state
+        return None
+
     def _check_start(self, q, jaw):
         result = self._state_validity(q, jaw)
         if not result.valid:
@@ -394,8 +430,8 @@ class MoveItTransfer:
         )), 4.0, "MoveIt allowed collisions").scene.allowed_collision_matrix
 
     @staticmethod
-    def _samples(start, goal):
-        count = int(np.ceil(np.max(np.abs(goal - start)) / HOME_SAMPLE_STEP))
+    def _samples(start, goal, *, step=HOME_SAMPLE_STEP):
+        count = int(np.ceil(np.max(np.abs(goal - start)) / float(step)))
         return np.linspace(start, goal, count + 1)
 
     @staticmethod
@@ -828,8 +864,8 @@ class MoveItTransfer:
                          cleanup=True)
 
     def plan_pregrasp(self, sim, start, actual_opening, *, actual_start=None, view_offset_xy=(-0.055, 0.0),
-                      obs_height_m=0.175, radial_pitch_deg=25.0):
-        """Plan Open + Transit to radial observation pose behind the cup for 25-deg side push-in."""
+                      obs_height_m=0.175, radial_pitch_deg=25.0, include_open=True):
+        """Plan optional Open + Transit to radial observation pose behind sim.pick."""
         original = self._allowed_collisions()
         mounted = self._allow_contacts(deepcopy(original), [("base_link", "assistive_table")])
         support = self._support(sim)
@@ -857,10 +893,10 @@ class MoveItTransfer:
                 float(obs_height_m),
             ))
             target_q = sim._solve(view_xyz, orientation, seed, data, limits)
-            steps = [
-                TransferStep(Phase("Open", 1.5, np.asarray(start).reshape(1, -1), actual_opening, OPEN)),
-                self._motion_step("Transit", start, [target_q], OPEN, 3.0),
-            ]
+            steps = []
+            if include_open:
+                steps.append(TransferStep(Phase("Open", 1.5, np.asarray(start).reshape(1, -1), actual_opening, OPEN)))
+            steps.append(self._motion_step("Transit", start, [target_q], OPEN, 3.0))
             return steps, orientation, yaw_rad, world_offset_xy
         finally:
             self._commit([_remove(obj.id) for obj in support] + [_remove(CUP_ID)], [], original, cleanup=True)
@@ -884,7 +920,9 @@ class MoveItTransfer:
         try:
             self._commit([*support, _cup("base_link", (*target_pick_xy, CUP_HEIGHT / 2))], acm=mounted)
             self._check_start(start, jaw)
-            step = self._motion_step("IBVS Align", start, [goal_q], jaw, 1.2)
+            joint_delta = float(np.max(np.abs(goal_q - start)))
+            min_dur = float(np.clip(joint_delta / 0.08, 0.42, 1.2))
+            step = self._motion_step("IBVS Align", start, [goal_q], jaw, min_dur)
             sweep_data = mujoco.MjData(sim.model)
             sweep_data.qpos[sim.finger_qpos] = (jaw, -jaw)
             sweep = [actual, *step.phase.path]
@@ -903,7 +941,8 @@ class MoveItTransfer:
                            radial_pitch_deg=DEFAULT_RADIAL_PITCH_DEG, from_home=False,
                            actual_opening=OPEN, actual_start=None,
                            auto_radial_compensation=True, auto_radial_offset=None,
-                           place_on_tray=None):
+                           place_on_tray=None, preview_pour=False, pour_tilt_deg=95.0,
+                           pour_radial_offset_m=0.0):
         """Plan grasp and placement at radial_pitch_deg (<=35 deg side push-in, >35 deg angled top-down)."""
         pitch_deg = float(radial_pitch_deg)
         if not MIN_GRASP_PITCH_DEG <= pitch_deg <= MAX_GRASP_PITCH_DEG:
@@ -934,7 +973,7 @@ class MoveItTransfer:
         )
         eff_place_radial = effective_place_radial_offset(
             grasp_radial_offset_m, pitch_deg, auto_compensate=radial_auto,
-            place_compensate=auto_radial_compensation,
+            place_compensate=auto_radial_compensation and not preview_pour,
         )
         pick_tcp_xy = _shift_radial(sim.pick, eff_radial)
         default_place = getattr(sim, "target", sim.tray)
@@ -1036,9 +1075,24 @@ class MoveItTransfer:
             )], acm=mounted)
             carrying = True
             steps.append(at("Lift", pick, pick_high, grasp_ori, CLOSED, 2.2, 4, q))
+            if preview_pour:
+                # Plan the excursion with the source still attached. The normal
+                # release/return planner resumes at exactly the last lift sample.
+                if sim.receiver_xy is None or on_tray_place or pick_on_tray:
+                    raise ValueError("Dry pour requires two tabletop cups")
+                r_recv = math.hypot(float(sim.receiver_xy[0]), float(sim.receiver_xy[1]))
+                eff_pour_z_off = effective_z_offset(
+                    grasp_z_offset_m, r_recv, pitch_deg, eff_radial, sag_compensate=auto_radial_compensation,
+                )
+                steps.extend(self._pour_preview_steps(
+                    sim, steps[-1].phase.path[-1], pick_high, pitch_deg, eff_radial,
+                    eff_pour_z_off, tilt_deg=pour_tilt_deg, pour_radial_offset_m=pour_radial_offset_m,
+                ))
             place_seed = np.array([place_yaw, -0.85, -1.0, 0.35, 0.0, 0.0])
             place_high_q = sim._solve(place_high, place_ori, place_seed, data, limits)
-            steps.append(self._motion_step("Transfer", steps[-1].phase.path[-1], [place_high_q], CLOSED, 3.0))
+            steps.append(self._motion_step(
+                "Transfer", steps[-1].phase.path[-1], [place_high_q], CLOSED, 1.2 if preview_pour else 3.0,
+            ))
             steps.append(at("Lower", place_high, place, place_ori, CLOSED, 2.4, 4, place_high_q))
             q = steps[-1].phase.path[-1]
             steps.append(hold("Release", 1.5, q, CLOSED, OPEN))
@@ -1052,6 +1106,85 @@ class MoveItTransfer:
             self._commit([_remove(obj.id) for obj in support] + [_remove(CUP_ID)],
                          [detached] if carrying else [], original,
                          cleanup=True)
+
+    def _pour_preview_steps(self, sim, start, pick_high, pitch, radial_offset, z_offset, *,
+                            tilt_deg=95.0, pour_radial_offset_m=0.0, hold_sec=1.5):
+        """Plan the collision-checked low-height side-approach pouring excursion."""
+        from .pouring import low_pour_geometry, low_tilt_poses
+
+        tilt_deg = float(tilt_deg)
+        if not math.isfinite(tilt_deg) or not 45.0 <= tilt_deg <= 105.0:
+            raise ValueError(f"倾倒角度 {tilt_deg:.1f}° 超出允许范围 [45°, 105°]")
+        pour_radial = float(pour_radial_offset_m)
+        if not math.isfinite(pour_radial) or not -0.06 <= pour_radial <= 0.06:
+            raise ValueError(f"倒水径向修正 {pour_radial * 1000:.1f} mm 超出允许范围 [-60, +60] mm")
+        ya, _ = _radial_orientation(sim.pick, pitch)
+        yb, upright = _radial_orientation(sim.receiver_xy, pitch)
+        dyaw = math.remainder(yb - ya, math.tau)
+        data = mujoco.MjData(sim.model)
+        limits = np.array([sim.model.joint(name).range for name in ARM_JOINTS])
+        raw_scale = float(getattr(self, "speed_scale", 1.0))
+        slow_scale = min(1.0, float(np.clip(raw_scale, MIN_SPEED_SCALE, MAX_SPEED_SCALE)))
+        max_vel = min(0.18, 0.18 * slow_scale)
+
+        pref_side = 1 if sim.pick[0] * sim.receiver_xy[1] >= sim.pick[1] * sim.receiver_xy[0] else -1
+        last_exc = None
+        for side in (pref_side, -pref_side):
+            try:
+                pivot_start, pivot_end, axis, lip = low_pour_geometry(
+                    sim.pick, sim.receiver_xy, radial_offset, pour_radial_offset=pour_radial, side=side,
+                )
+                # Apply receiver-radius height sag correction so the physical pouring lip stays ~5.5 cm above rim.
+                pivot_start[2] += z_offset
+                pivot_end[2] += z_offset
+                stage_tcp = pivot_start - lip
+                high = np.r_[pick_high[:2], max(float(pick_high[2]), float(stage_tcp[2]))]
+                q = start
+
+                def solve(pos, orientation):
+                    nonlocal q
+                    goal = sim._solve(pos, orientation, q, data, limits)
+                    if np.max(np.abs(goal - q)) > 0.12:
+                        raise ValueError("Discontinuous pour IK")
+                    q = goal
+                    return q
+
+                rise = [start]
+                rise.extend(solve(pos, _radial_orientation(sim.pick, pitch)[1])
+                            for pos in np.linspace(pick_high, high, 12)[1:])
+                carry = [q]
+                for t in np.linspace(0., 1., 35)[1:]:
+                    orientation = Rotation.from_euler("ZY", [ya + dyaw*t, math.radians(pitch)]).as_matrix()
+                    carry.append(solve(high + t * (stage_tcp - high), orientation))
+                tilt = [q]
+                for pos, orientation in list(
+                    low_tilt_poses(pivot_start, pivot_end, axis, lip, upright, degrees=tilt_deg)
+                )[1:]:
+                    tilt.append(solve(pos, orientation))
+
+                forward = []
+                raw_segments = []
+                for name, path, base_duration in (("Clearance", rise, 2.), ("Carry", carry, 4.), ("Tilt", tilt, 6.)):
+                    duration = base_duration / slow_scale
+                    points, times = self._retime_continuous(path, duration, max_joint_speed=max_vel)
+                    check_samples = []
+                    for first, last in zip(points, points[1:]):
+                        check_samples.extend(self._samples(first, last, step=POUR_SAMPLE_STEP)[1:])
+                    bad_state = self._validate_states_batch(check_samples, CLOSED)
+                    if bad_state is not None:
+                        raise RuntimeError(f"Dry pour {name}: {self._contact_details(bad_state)}")
+                    raw_segments.append((points, times, duration))
+                    tail = float(hold_sec) if name == "Tilt" else 0.04
+                    forward.append(self._timed_step(name, points, times, CLOSED, duration, hold_tail=tail))
+                reverse = []
+                for name, (points, times, duration) in zip(("Upright", "Return", "Descend"), reversed(raw_segments)):
+                    rev_times = times[-1] - times[::-1]
+                    reverse.append(self._timed_step(name, points[::-1], rev_times, CLOSED, duration, hold_tail=0.04))
+                return forward + reverse
+            except (ValueError, RuntimeError) as exc:
+                last_exc = exc
+                continue
+        raise last_exc
 
     def plan_serve_to_mouth(
         self,

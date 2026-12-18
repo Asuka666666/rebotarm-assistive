@@ -32,6 +32,9 @@ def generate_launch_description():
         "'/", arm_namespace, "/safety_stop' if ", live, " else ''",
     ])
     camera = LaunchConfiguration("camera_device")
+    cup_pair_mode = LaunchConfiguration("cup_pair_mode")
+    publish_cup_pair = LaunchConfiguration("publish_cup_pair")
+    aruco_layout = LaunchConfiguration("aruco_layout_file")
     wrist_camera = LaunchConfiguration("wrist_camera_device")
     wrist_ibvs = LaunchConfiguration("wrist_ibvs_calibration_file")
     wrist_ibvs_steep = LaunchConfiguration("wrist_ibvs_steep_calibration_file")
@@ -51,12 +54,27 @@ def generate_launch_description():
         DeclareLaunchArgument("camera_device", default_value="", description="Optional overhead camera device"),
         DeclareLaunchArgument("show_camera_preview", default_value="false",
                               description="Open separate OpenCV camera preview windows (disabled by default since RViz embeds both feeds)"),
-        DeclareLaunchArgument("vision_topic", default_value=PythonExpression([
-            "'/tabletop/detections' if '", execute, "'.lower() in ('true','1') or '", camera, "' else ''",
-        ])),
         DeclareLaunchArgument("calibration_file", default_value="", description="Overhead camera tabletop calibration"),
         DeclareLaunchArgument("aruco_layout_file", default_value="",
                               description="Optional tabletop ArUco layout JSON for online overhead extrinsic updates"),
+        DeclareLaunchArgument("cup_pair_mode", default_value="false",
+                              description="Detect two identical cups (A/B) on /tabletop/cup_pair only"),
+        DeclareLaunchArgument("publish_cup_pair", default_value=PythonExpression([
+            "'true' if bool('", aruco_layout, "') else 'false'",
+        ]), description="Also publish /tabletop/cup_pair alongside /tabletop/detections for RViz pouring"),
+        DeclareLaunchArgument("vision_topic", default_value=PythonExpression([
+            "'' if '", cup_pair_mode, "'.lower() in ('true', '1') else ("
+            "'/tabletop/detections' if '", execute, "'.lower() in ('true','1') or '", camera, "' else '')",
+        ])),
+        DeclareLaunchArgument("cup_pair_topic", default_value=PythonExpression([
+            "'/tabletop/cup_pair' if '", cup_pair_mode, "'.lower() in ('true', '1') or "
+            "('", publish_cup_pair, "'.lower() in ('true', '1') and bool('", aruco_layout, "')) else ''",
+        ])),
+        DeclareLaunchArgument("pour_tilt_deg", default_value="95.0",
+                              description="Maximum pouring tilt angle in degrees (45-105)"),
+        DeclareLaunchArgument("pour_radial_offset_m", default_value=PythonExpression([
+            "'-0.015' if '", execute, "'.lower() in ('true', '1') else '0.0'",
+        ]), description="Radial offset in metres applied to the pouring pivot (- = closer to base)"),
         DeclareLaunchArgument("wrist_camera_device", default_value="",
                               description="Optional wrist RGB camera device (e.g. RealSense D435i RGB /dev/v4l/by-path/...)"),
         DeclareLaunchArgument("wrist_ibvs_calibration_file", default_value="",
@@ -120,7 +138,10 @@ def generate_launch_description():
             condition=IfCondition(PythonExpression(["bool('", camera, "')"])),
             parameters=[{"camera_device": camera, "calibration_file": LaunchConfiguration("calibration_file"),
                          "aruco_layout_file": LaunchConfiguration("aruco_layout_file"),
-                         "use_orange_cup_marker": True, "show_preview": ParameterValue(
+                         "use_orange_cup_marker": True,
+                         "cup_pair_mode": ParameterValue(cup_pair_mode, value_type=bool),
+                         "publish_cup_pair": ParameterValue(publish_cup_pair, value_type=bool),
+                         "show_preview": ParameterValue(
                              LaunchConfiguration("show_camera_preview"), value_type=bool),
                          "tray_rim_height_m": ParameterValue(LaunchConfiguration("tray_rim_height_m"), value_type=float)}],
         ),
@@ -150,6 +171,9 @@ def generate_launch_description():
                 "hardware_joint_states_topic": LaunchConfiguration("hardware_joint_states_topic"),
                 "arm_namespace": arm_namespace,
                 "vision_topic": ParameterValue(LaunchConfiguration("vision_topic"), value_type=str),
+                "cup_pair_topic": ParameterValue(LaunchConfiguration("cup_pair_topic"), value_type=str),
+                "pour_tilt_deg": ParameterValue(LaunchConfiguration("pour_tilt_deg"), value_type=float),
+                "pour_radial_offset_m": ParameterValue(LaunchConfiguration("pour_radial_offset_m"), value_type=float),
                 "wrist_vision_topic": ParameterValue(LaunchConfiguration("wrist_vision_topic"), value_type=str),
                 "wrist_ibvs_calibration_file": ParameterValue(wrist_ibvs, value_type=str),
                 "wrist_ibvs_steep_calibration_file": ParameterValue(wrist_ibvs_steep, value_type=str),

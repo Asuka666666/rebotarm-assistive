@@ -43,7 +43,7 @@ class TabletopDetector:
         self._last_rim = None
         self._tray_template = None
 
-    def detect(self, frame):
+    def detect(self, frame, *, cup_pair_mode=False):
         height, width = frame.shape[:2]
         if (width, height) != self._image_size:
             self._last_rim = None
@@ -61,6 +61,14 @@ class TabletopDetector:
         gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
         offset = np.array([x1, y1])
         calibrated = self.calibration is not None and self.calibration.intrinsics.image_size_px == (width, height)
+        if cup_pair_mode:
+            # Only use the calibrated orange rim model. Never substitute a tray or
+            # an uncalibrated circle for a missing second cup.
+            if not calibrated or self.cup_rim_height_m < 0 or self.cup_rim_diameter_m <= 0:
+                return []
+            cups = self._orange_cups(crop, size, offset=offset, scale=scale,
+                                     fit_rim=True, pair_mode=True)
+            return self._detections((("cup", c) for c in cups), offset, scale)
         tray_size_matches = partial(self._tray_size_matches, offset=offset, scale=scale) if calibrated else None
         tray = self._tray(gray, crop, size, tray_size_matches)
         if tray is None:
@@ -74,11 +82,48 @@ class TabletopDetector:
             rim_size_matches = partial(self._rim_size_matches, offset=offset, scale=scale)
         cup = None
         if self.use_orange_cup_marker:
-            cup = self._orange_cup(crop, size, offset=offset, scale=scale, fit_rim=rim_size_matches is not None)
+            cup = next(self._orange_cups(crop, size, offset=offset, scale=scale,
+                                         fit_rim=rim_size_matches is not None), None)
         if cup is None and not (self.use_orange_cup_marker and rim_size_matches is not None):
             cup = self._cup(gray, tray, size, rim_size_matches)
+        return self._detections((("cup", cup), ("tray", tray)), offset, scale)
+
+    def detect_with_pair(self, frame, *, want_pair=True):
+        """Single-pass detection returning (normal_detections, pair_detections)."""
+        height, width = frame.shape[:2]
+        scale = min(1.0, WORK_WIDTH / width)
+        image = cv2.resize(frame, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale < 1 else frame
+        h, w = image.shape[:2]
+        left, top, right, bottom = self.roi
+        x1, y1, x2, y2 = round(left * w), round(top * h), round(right * w), round(bottom * h)
+        crop = image[y1:y2, x1:x2]
+        if min(crop.shape[:2]) < 32:
+            return [], []
+        size = w / WORK_WIDTH
+        offset = np.array([x1, y1])
+        calibrated = self.calibration is not None and self.calibration.intrinsics.image_size_px == (width, height)
+        if not (calibrated and self.use_orange_cup_marker and self.cup_rim_height_m >= 0 and self.cup_rim_diameter_m > 0):
+            return self.detect(frame), []
+        cups = list(self._orange_cups(crop, size, offset=offset, scale=scale, fit_rim=True, pair_mode=True))
+        pair_detections = self._detections((("cup", c) for c in cups), offset, scale) if want_pair else []
+        tray = None
+        if len(cups) < 2:
+            gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+            tray_size_matches = partial(self._tray_size_matches, offset=offset, scale=scale)
+            tray = self._tray(gray, crop, size, tray_size_matches)
+            if tray is None:
+                tray = self._track_tray(gray, size)
+            else:
+                center, outline = tray
+                tx, ty, w_box, h_box = cv2.boundingRect(outline)
+                self._tray_template = (gray[ty:ty + h_box, tx:tx + w_box].copy(), (tx, ty), center, outline)
+        normal_detections = self._detections((("cup", cups[0] if cups else None), ("tray", tray)), offset, scale)
+        return normal_detections, pair_detections
+
+    @staticmethod
+    def _detections(candidates, offset, scale):
         detections = []
-        for label, candidate in (("cup", cup), ("tray", tray)):
+        for label, candidate in candidates:
             if candidate is None:
                 continue
             center, outline = candidate
@@ -100,10 +145,39 @@ class TabletopDetector:
         diameter = (np.linalg.norm(right - left) + np.linalg.norm(bottom - top)) / 2
         return 0.82 * self.cup_rim_diameter_m <= diameter <= 1.18 * self.cup_rim_diameter_m
 
-    def _orange_cup(self, color, size, *, offset, scale, fit_rim):
+    @staticmethod
+    def _split_merged_orange_seeds(contour, mask_shape, size):
+        """Split touching/merged orange cup silhouettes into per-cup rim seeds via distance transform."""
+        x, y, bw, bh = cv2.boundingRect(contour)
+        pad = 2
+        blob = np.zeros((bh + 2 * pad, bw + 2 * pad), dtype=np.uint8)
+        shifted = contour - np.array([[[x - pad, y - pad]]], dtype=np.int32)
+        cv2.drawContours(blob, [shifted], -1, 255, -1)
+        dist = cv2.distanceTransform(blob, cv2.DIST_L2, 5)
+        sigma = max(1.5, 4.0 * size)
+        smooth = cv2.GaussianBlur(dist, (0, 0), sigma)
+        r_nms = max(5, int(round(36.0 * size)))
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r_nms + 1, 2 * r_nms + 1))
+        local_max = (smooth == cv2.dilate(smooth, kernel)) & (dist >= 16.0 * size)
+        ys, xs = np.where(local_max)
+        peaks = sorted(zip(dist[ys, xs], xs, ys), reverse=True)
+        return [np.array([float(px + x - pad), float(py + y - pad)]) for _, px, py in peaks[:4]]
+
+    def _orange_cups(self, color, size, *, offset, scale, fit_rim, pair_mode=False):
         hsv = cv2.cvtColor(color, cv2.COLOR_BGR2HSV)
-        mask = cv2.inRange(hsv, (5, 105, 95), (25, 255, 255))
-        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+        # Under bright overhead lighting, specular glare on the white tabletop can wash
+        # an orange cup's interior saturation down to ~65-100 while the table stays <30.
+        # Keep a strict seed mask when uncalibrated, and relax saturation when the metric
+        # rim fitter validates exact 75 mm circular geometry.
+        seed_mask = cv2.inRange(hsv, (4, 75, 95), (26, 255, 255)) if fit_rim else cv2.inRange(hsv, (5, 105, 95), (25, 255, 255))
+        rim_mask = cv2.inRange(hsv, (4, 58, 95), (26, 255, 255)) if fit_rim else seed_mask
+        contours, _ = cv2.findContours(seed_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+        seen_centers = []
+        min_center_sep = 40.0 * size
+
+        def _is_new(center_xy):
+            return all(float(np.linalg.norm(center_xy - prev)) >= min_center_sep for prev in seen_centers)
+
         for contour in sorted(contours, key=cv2.contourArea, reverse=True):
             area = cv2.contourArea(contour)
             if area < 1400 * size**2:
@@ -114,25 +188,53 @@ class TabletopDetector:
             short, long = sorted(axes)
             max_axis = (155 if fit_rim else 112) * size
             min_axis = (44 if fit_rim else 48) * size
-            max_aspect = 1.75 if fit_rim else 1.35
+            # At the edge of the table the orange side may merge with the lip.
+            # Relax only the seed filter; the metric rim fit must still pass.
+            max_aspect = 2.0 if pair_mode else (1.75 if fit_rim else 1.35)
             min_fill = 0.60 if fit_rim else 0.80
-            if not (min_axis <= short <= long <= max_axis and long <= max_aspect * short):
-                continue
             radius = np.sqrt(short * long) / 2
-            # The mouth has a filled, nearly elliptical orange region. When fit_rim is active,
-            # allow a looser seed so orange reflections on the metal tray still reach rim fitting.
-            if not min_fill <= area / (np.pi * radius**2) <= 1.05:
+            fill = area / (np.pi * radius**2)
+            single_ok = (
+                min_axis <= short <= long <= max_axis
+                and long <= max_aspect * short
+                and min_fill <= fill <= 1.05
+            )
+            if single_ok:
+                if fit_rim:
+                    cup = self._fit_orange_rim(hsv[:, :, 1], rim_mask, center, offset, scale)
+                    if cup is not None and _is_new(cup[0]):
+                        seen_centers.append(cup[0])
+                        yield cup
+                    # An elongated contour (aspect > 1.45) can also be two very close touching cups
+                    # whose merged long axis still sits below max_axis; check for >=2 distance peaks.
+                    if pair_mode and long > 1.45 * short and area >= 2400 * size**2:
+                        seeds = self._split_merged_orange_seeds(contour, seed_mask.shape, size)
+                        if len(seeds) >= 2:
+                            for seed in seeds:
+                                extra = self._fit_orange_rim(hsv[:, :, 1], rim_mask, seed, offset, scale)
+                                if extra is not None and _is_new(extra[0]):
+                                    seen_centers.append(extra[0])
+                                    yield extra
+                    continue
+                outline = cv2.ellipse2Poly(tuple(np.rint(center).astype(int)),
+                                           tuple(np.rint(np.array(axes) / 2).astype(int)),
+                                           round(angle), 0, 360, 8)
+                yield np.array(center), outline
                 continue
-            if fit_rim:
-                cup = self._fit_orange_rim(hsv[:, :, 1], mask, center, offset, scale)
-                if cup is not None:
-                    return cup
-                continue
-            outline = cv2.ellipse2Poly(tuple(np.rint(center).astype(int)),
-                                       tuple(np.rint(np.array(axes) / 2).astype(int)),
-                                       round(angle), 0, 360, 8)
-            return np.array(center), outline
-        return None
+            # Two close cups can merge into one figure-8 orange blob in the 2D projection.
+            # Split by distance-transform peaks and validate each cup independently via metric rim fit.
+            if (
+                fit_rim
+                and pair_mode
+                and area >= 2400 * size**2
+                and min_axis <= short <= max_axis
+                and long <= 2.6 * max_axis
+            ):
+                for seed in self._split_merged_orange_seeds(contour, seed_mask.shape, size):
+                    cup = self._fit_orange_rim(hsv[:, :, 1], rim_mask, seed, offset, scale)
+                    if cup is not None and _is_new(cup[0]):
+                        seen_centers.append(cup[0])
+                        yield cup
 
     def _fit_orange_rim(self, saturation, orange, seed, offset, scale):
         """Use orange pixels to seed a search for the lip on the cup-mouth plane."""

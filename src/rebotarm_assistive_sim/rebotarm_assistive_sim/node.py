@@ -148,6 +148,8 @@ class CupTransferNode(Node):
             self.create_service(Trigger, "locate_head", self._locate_head)
             self.create_service(Trigger, "serve_to_mouth", self._serve_to_mouth)
             self.create_service(Trigger, "retract_from_mouth", self._retract_from_mouth)
+            self.create_service(Trigger, "pour_ab", lambda _, res: self._pour(res, "AB"))
+            self.create_service(Trigger, "pour_ba", lambda _, res: self._pour(res, "BA"))
         if self.runner and self.runner.execute:
             power_group = MutuallyExclusiveCallbackGroup()
             self.create_service(Trigger, "enable", lambda _, response: self._set_power(response, enable=True),
@@ -156,7 +158,9 @@ class CupTransferNode(Node):
                                 callback_group=power_group)
         self.create_service(Trigger, "safety_stop", self._safety_stop)
         self.create_service(Trigger, "safety_release", self._safety_release)
-        self.scene_editable = not (self.runner and (self.runner.execute or self.runner.vision_topic))
+        self.scene_editable = not (
+            self.runner and (self.runner.execute or self.runner.vision_topic or self.runner.cup_pair_topic)
+        )
         self.add_on_set_parameters_callback(self._on_scene_parameters)
         if self.scene_editable:
             self.create_service(Trigger, "randomize_scene", self._randomize_scene)
@@ -191,6 +195,8 @@ class CupTransferNode(Node):
                     "grasp_close_margin_m",
                     "motion_speed_scale",
                     "serve_z_offset_m",
+                    "pour_tilt_deg",
+                    "pour_radial_offset_m",
                     "auto_locate_head_before_serve",
                 ):
                     if key in saved and hasattr(self.runner, key):
@@ -650,6 +656,8 @@ class CupTransferNode(Node):
                 color = (0.09, 0.38, 0.68, 1.0) if name == "tray_floor" else (0.19, 0.59, 0.84, 1.0)
             elif name.startswith("cup_"):
                 color = (1.0, 0.45, 0.12, 1.0)
+            elif name.startswith("receiver_"):
+                color = (0.10, 0.60, 1.0, 1.0)
             else:
                 continue
             geom_type = model.geom_type[i]
@@ -747,6 +755,24 @@ class CupTransferNode(Node):
         self.auto_pending = False
         response.success = True
         response.message = "已启动安全缩回（近脸低速后撤并放回桌面）"
+        return response
+
+    def _pour(self, response, direction):
+        if self.safety_latched:
+            response.message = "已触发软件急停锁止，请先点击「解除软件锁止」"
+            return response
+        if self._scene_busy():
+            response.message = "机械臂正在运行中，请稍候"
+            return response
+        label = f"倒水 {direction[0]} → {direction[1]}"
+        try:
+            self.runner.start(self.positions, pour_direction=direction, task_label=label)
+        except RuntimeError as exc:
+            response.message = str(exc)
+            return response
+        self.auto_pending = False
+        response.success = True
+        response.message = f"已启动：{label}"
         return response
 
     def _safety_stop(self, _request, response):
@@ -914,11 +940,24 @@ class CupTransferNode(Node):
 
     def _markers(self, stamp, observed):
         model, data = self.sim.model, self.sim.data
+        has_pair_topic = bool(self.runner and self.runner.cup_pair_topic and not self.active)
+        pair_status = self.runner.live_pair_status() if has_pair_topic else None
+        pair_mode = bool(
+            has_pair_topic
+            and (
+                not self.runner.vision_topic
+                or (pair_status and (pair_status.get("ready") or pair_status.get("locked")))
+            )
+        )
         markers = []
         for geom_id, color, shape, mesh_points in self.geometry:
             marker = self._marker(stamp, geom_id, shape)
             x, y, z = map(float, data.geom_xpos[geom_id])
             label = model.geom(geom_id).name.split("_", 1)[0]
+            if pair_mode and label in ("cup", "tray", "receiver"):
+                marker.action = Marker.DELETE
+                markers.append(marker)
+                continue
             if observed is not None and label in ("cup", "tray"):
                 if label not in observed:
                     marker.action = Marker.DELETE
@@ -943,7 +982,7 @@ class CupTransferNode(Node):
         ring = self._marker(stamp, model.ngeom, Marker.LINE_STRIP)
         ring.scale.x = 0.0025
         ring.color.r, ring.color.g, ring.color.b, ring.color.a = (1.0, 0.65, 0.28, 1.0)
-        cup = self.sim.pick if observed is None else observed.get("cup")
+        cup = None if pair_mode else (self.sim.pick if observed is None else observed.get("cup"))
         if cup is None:
             ring.action = Marker.DELETE
         else:
@@ -1025,6 +1064,25 @@ class CupTransferNode(Node):
         bar.points.append(Point(x=float(stop_x + CUP_RIM_RADIUS), y=float(my), z=float(stop_z)))
         markers.append(bar)
 
+        pair_base_id = base_id + 20
+        for idx, (cid, rgba) in enumerate((("A", (0.09, 0.78, 0.49, 0.92)), ("B", (0.10, 0.60, 1.0, 0.92)))):
+            xy = pair_status.get(f"{cid}_xy_m") if (pair_mode and pair_status) else None
+            cyl = self._marker(stamp, pair_base_id + idx * 2, Marker.CYLINDER)
+            lbl = self._marker(stamp, pair_base_id + idx * 2 + 1, Marker.TEXT_VIEW_FACING)
+            if xy is None:
+                cyl.action = Marker.DELETE
+                lbl.action = Marker.DELETE
+            else:
+                cyl.pose.position.x, cyl.pose.position.y, cyl.pose.position.z = float(xy[0]), float(xy[1]), CUP_HEIGHT / 2.0
+                cyl.scale.x = cyl.scale.y = CUP_RIM_RADIUS * 2.0
+                cyl.scale.z = CUP_HEIGHT
+                cyl.color.r, cyl.color.g, cyl.color.b, cyl.color.a = rgba
+                lbl.pose.position.x, lbl.pose.position.y, lbl.pose.position.z = float(xy[0]), float(xy[1]), CUP_HEIGHT + 0.045
+                lbl.scale.z = 0.036
+                lbl.color.r, lbl.color.g, lbl.color.b, lbl.color.a = rgba
+                lbl.text = cid
+            markers.extend((cyl, lbl))
+
         return MarkerArray(markers=markers)
 
     def _tick(self):
@@ -1054,8 +1112,24 @@ class CupTransferNode(Node):
         )
         phase = self.sim.phase if self.active or self.sim.result else "就绪，等待启动"
         if observed is not None:
-            missing = [name for label, name in (("cup", "杯子"), ("tray", "托盘")) if label not in observed]
-            phase = "等待相机识别：" + "、".join(missing) if missing else "相机已定位杯子和托盘"
+            pair_info = (
+                self.runner.live_pair_status()
+                if self.runner and self.runner.cup_pair_topic and not self.active
+                else None
+            )
+            if pair_info and pair_info.get("four_tag_ready") and "tray" not in observed:
+                phase = "顶视已稳定定位 A/B 双杯（4 标记就绪，可倒水）"
+            else:
+                missing = [name for label, name in (("cup", "杯子"), ("tray", "托盘")) if label not in observed]
+                phase = "等待相机识别：" + "、".join(missing) if missing else "相机已定位杯子和托盘"
+        elif self.runner and self.runner.cup_pair_topic and not self.active:
+            pair_info = self.runner.live_pair_status()
+            if pair_info.get("four_tag_ready"):
+                phase = "顶视已稳定定位 A/B 杯（4 标记就绪）"
+            elif pair_info.get("ready"):
+                phase = f"双杯已定位（当前 {pair_info.get('marker_count', 0)} 个标记，等待 4 标记稳定）"
+            else:
+                phase = "等待顶视相机识别 A、B 两个杯子"
         if self.runner:
             phase = self.runner.stage or phase
             if not self.active and self.runner.message:
@@ -1169,7 +1243,13 @@ class CupTransferNode(Node):
                 "grasp_radial_offset_m": float(self.runner.grasp_radial_offset_m),
                 "grasp_close_margin_m": float(self.runner.grasp_close_margin_m),
                 "motion_speed_scale": float(self.runner.motion_speed_scale),
+                "pour_tilt_deg": float(self.runner.pour_tilt_deg),
+                "pour_radial_offset_m": float(self.runner.pour_radial_offset_m),
                 "ibvs_enabled": self.runner.wrist_ibvs is not None,
+                **(
+                    {"cup_pair": self.runner.live_pair_status()}
+                    if getattr(self.runner, "cup_pair_topic", "") else {}
+                ),
                 **(
                     self.runner.live_wrist_mouth_status()
                     if hasattr(self.runner, "live_wrist_mouth_status") else {}
