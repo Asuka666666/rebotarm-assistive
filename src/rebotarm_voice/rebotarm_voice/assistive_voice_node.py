@@ -139,14 +139,31 @@ class AssistiveVoiceNode(Node):
     def _load_model(self):
         try:
             from faster_whisper import WhisperModel
-            model = WhisperModel(
-                self.model_size,
-                device=self.model_device,
-                compute_type=self.compute_type,
-                download_root=self.model_cache or None,
-                cpu_threads=self.cpu_threads,
-                local_files_only=True,
-            )
+            try:
+                model = WhisperModel(
+                    self.model_size,
+                    device=self.model_device,
+                    compute_type=self.compute_type,
+                    download_root=self.model_cache or None,
+                    cpu_threads=self.cpu_threads,
+                    local_files_only=True,
+                )
+            except Exception as offline_exc:
+                self.get_logger().warning(
+                    f"Local Whisper cache for '{self.model_size}' unavailable ({offline_exc}); "
+                    "attempting one-time online download..."
+                )
+                with self.lock:
+                    self.last_result = f"本地未缓存 Whisper ({self.model_size})，正在尝试联网下载…"
+                self._publish_state()
+                model = WhisperModel(
+                    self.model_size,
+                    device=self.model_device,
+                    compute_type=self.compute_type,
+                    download_root=self.model_cache or None,
+                    cpu_threads=self.cpu_threads,
+                    local_files_only=False,
+                )
             with self.lock:
                 self.model = model
                 self.model_ready = True
@@ -158,7 +175,11 @@ class AssistiveVoiceNode(Node):
             with self.lock:
                 self.model_ready = False
                 self.mode = "error"
-                self.error = f"离线语音模型加载失败: {exc}"
+                self.error = (
+                    f"离线语音模型加载失败: {exc} "
+                    f"（可先执行: HF_ENDPOINT=https://hf-mirror.com python3 -c "
+                    f"\"from faster_whisper.utils import download_model; download_model('{self.model_size}')\"）"
+                )
                 self.last_result = self.error
             self.get_logger().error(self.error)
         self._publish_state()

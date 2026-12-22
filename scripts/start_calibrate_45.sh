@@ -10,6 +10,7 @@ unset CONDA_PREFIX CONDA_DEFAULT_ENV CONDA_PROMPT_MODIFIER CONDA_SHLVL
 
 source /opt/ros/jazzy/setup.bash
 source "$PROJECT_DIR/install/setup.bash"
+export ROS_AUTOMATIC_DISCOVERY_RANGE="${ROS_AUTOMATIC_DISCOVERY_RANGE:-LOCALHOST}"
 export PYTHONPATH="$PROJECT_DIR/build/cup-physics-deps${PYTHONPATH:+:$PYTHONPATH}"
 
 exec /usr/bin/python3 "$PROJECT_DIR/scripts/calibrate_wrist_ibvs_45.py" "$@"
