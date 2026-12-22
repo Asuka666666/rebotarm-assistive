@@ -1,0 +1,11 @@
+{
+  "profiles": {
+    "real_dual": {
+      "grasp_close_margin_m": 0.009,
+      "grasp_radial_offset_m": 0.004,
+      "grasp_z_offset_m": 0.05,
+      "motion_speed_scale": 1.0,
+      "place_z_offset_m": 0.028
+    }
+  }
+}

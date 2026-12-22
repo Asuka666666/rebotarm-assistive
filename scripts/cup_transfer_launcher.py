@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import select
+import shutil
 import signal
 import subprocess
 import sys
@@ -29,8 +30,33 @@ from std_msgs.msg import String
 from std_srvs.srv import Trigger
 
 
-PROJECT_DIR = Path("/home/syh/project")
+PROJECT_DIR = Path(__file__).resolve().parents[1]
+DEFAULT_CALIBRATION_DIR = PROJECT_DIR / "config/calibration"
 USER_SETTINGS_FILE = PROJECT_DIR / "build/cup-transfer-user-settings.json"
+
+
+def _resolve_calibration_file(filename: str) -> Path:
+    """Prefer local build/<filename> overrides, falling back to tracked config/calibration/<filename>."""
+    local_path = PROJECT_DIR / "build" / filename
+    if local_path.is_file():
+        return local_path
+    default_path = DEFAULT_CALIBRATION_DIR / filename
+    if default_path.is_file():
+        return default_path
+    return local_path
+
+
+def _ensure_user_settings_file() -> Path:
+    """Seed build/cup-transfer-user-settings.json from tracked defaults on fresh clones."""
+    if not USER_SETTINGS_FILE.is_file():
+        default_settings = DEFAULT_CALIBRATION_DIR / "cup-transfer-user-settings.json"
+        if default_settings.is_file():
+            try:
+                USER_SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(default_settings, USER_SETTINGS_FILE)
+            except Exception:
+                return default_settings
+    return USER_SETTINGS_FILE
 
 
 def _driver_pid_file() -> Path:
@@ -287,6 +313,7 @@ class CupTransferSupervisor(Node):
 
     def _launch_args_for(self, target: str, overhead_cam: str = "") -> list[str]:
         profile = "sim" if target == "sim" else ("real_dual" if self.vision_mode == "dual" else "real_overhead")
+        settings_file = _ensure_user_settings_file()
         if target == "sim":
             args = [
                 "execute_hardware:=false",
@@ -295,7 +322,7 @@ class CupTransferSupervisor(Node):
                 "use_rviz:=false",
                 "use_moveit:=true",
                 "auto_home_after_transfer:=true",
-                f"user_settings_file:={USER_SETTINGS_FILE}",
+                f"user_settings_file:={settings_file}",
                 f"user_settings_profile:={profile}",
             ]
         else:
@@ -304,27 +331,27 @@ class CupTransferSupervisor(Node):
                 "auto_start:=false",
                 "use_rviz:=false",
                 f"camera_device:={overhead_cam}",
-                f"calibration_file:={PROJECT_DIR / 'build/overhead-table-calibration-current.json'}",
-                f"aruco_layout_file:={PROJECT_DIR / 'build/aruco_table_layout.json'}",
+                f"calibration_file:={_resolve_calibration_file('overhead-table-calibration-current.json')}",
+                f"aruco_layout_file:={_resolve_calibration_file('aruco_table_layout.json')}",
                 "grasp_close_margin_m:=0.009",
                 "grasp_radial_offset_m:=0.0",
                 "allow_soft_cup_grasp:=true",
                 "auto_home_after_transfer:=true",
-                f"user_settings_file:={USER_SETTINGS_FILE}",
+                f"user_settings_file:={settings_file}",
                 f"user_settings_profile:={profile}",
             ]
             if self.vision_mode == "dual":
                 args += [
                     "wrist_camera_device:=auto",
-                    f"wrist_ibvs_calibration_file:={PROJECT_DIR / 'build/wrist-ibvs-calibration.json'}",
+                    f"wrist_ibvs_calibration_file:={_resolve_calibration_file('wrist-ibvs-calibration.json')}",
                     "grasp_z_offset_m:=0.045",
                     "place_z_offset_m:=0.037",
                     "pour_radial_offset_m:=-0.015",
                 ]
-                steep_cal = PROJECT_DIR / "build/wrist-ibvs-calibration-45.json"
+                steep_cal = _resolve_calibration_file("wrist-ibvs-calibration-45.json")
                 if steep_cal.is_file():
                     args.append(f"wrist_ibvs_steep_calibration_file:={steep_cal}")
-                wrist_ext = PROJECT_DIR / "build/wrist-camera-extrinsics.json"
+                wrist_ext = _resolve_calibration_file("wrist-camera-extrinsics.json")
                 args.append(f"wrist_extrinsics_file:={wrist_ext}")
         return args + self.extra_args
 

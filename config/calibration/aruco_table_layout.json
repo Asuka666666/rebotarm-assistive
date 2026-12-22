@@ -1,0 +1,48 @@
+{
+  "dictionary": "DICT_4X4_50",
+  "table_z_m": 0.0,
+  "min_markers": 2,
+  "max_reprojection_error_px": 15.0,
+  "xy_bias_m": [
+    0.0,
+    0.0
+  ],
+  "markers": [
+    {
+      "id": 0,
+      "center_xy_m": [
+        0.0,
+        -0.25
+      ],
+      "size_m": 0.04,
+      "yaw_deg": 180.0
+    },
+    {
+      "id": 1,
+      "center_xy_m": [
+        0.45,
+        -0.25
+      ],
+      "size_m": 0.04,
+      "yaw_deg": 180.0
+    },
+    {
+      "id": 2,
+      "center_xy_m": [
+        0.0,
+        0.25
+      ],
+      "size_m": 0.04,
+      "yaw_deg": 180.0
+    },
+    {
+      "id": 3,
+      "center_xy_m": [
+        0.45,
+        0.25
+      ],
+      "size_m": 0.04,
+      "yaw_deg": 180.0
+    }
+  ]
+}

@@ -45,7 +45,7 @@ from rebotarm_vision.camera_selection import select_camera
 from rebotarm_vision.wrist_cup_detector import WristCupDetector, WristIBVSCalibration, annotate_wrist
 
 
-PROJECT_DIR = Path("/home/syh/project")
+PROJECT_DIR = Path(__file__).resolve().parents[1]
 METRES_PER_MOTOR_RAD = 0.01
 
 

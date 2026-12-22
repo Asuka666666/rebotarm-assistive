@@ -28,16 +28,33 @@ if [[ -z "$OVERHEAD_CAM" ]]; then
     exit 1
 fi
 
+resolve_calib() {
+    local name="$1"
+    if [[ -f "$PROJECT_DIR/build/$name" ]]; then
+        printf '%s' "$PROJECT_DIR/build/$name"
+    elif [[ -f "$PROJECT_DIR/config/calibration/$name" ]]; then
+        printf '%s' "$PROJECT_DIR/config/calibration/$name"
+    else
+        printf '%s' "$PROJECT_DIR/build/$name"
+    fi
+}
+
+USER_SETTINGS="$PROJECT_DIR/build/cup-transfer-user-settings.json"
+if [[ ! -f "$USER_SETTINGS" && -f "$PROJECT_DIR/config/calibration/cup-transfer-user-settings.json" ]]; then
+    mkdir -p "$PROJECT_DIR/build"
+    cp "$PROJECT_DIR/config/calibration/cup-transfer-user-settings.json" "$USER_SETTINGS"
+fi
+
 ARGS=(
     "execute_hardware:=true"
     "cup_pair_mode:=true"
     "auto_start:=false"
     "camera_device:=$OVERHEAD_CAM"
-    "calibration_file:=$PROJECT_DIR/build/overhead-table-calibration-current.json"
-    "aruco_layout_file:=$PROJECT_DIR/build/aruco_table_layout.json"
+    "calibration_file:=$(resolve_calib overhead-table-calibration-current.json)"
+    "aruco_layout_file:=$(resolve_calib aruco_table_layout.json)"
     "wrist_camera_device:=auto"
-    "wrist_ibvs_calibration_file:=$PROJECT_DIR/build/wrist-ibvs-calibration.json"
-    "wrist_extrinsics_file:=$PROJECT_DIR/build/wrist-camera-extrinsics.json"
+    "wrist_ibvs_calibration_file:=$(resolve_calib wrist-ibvs-calibration.json)"
+    "wrist_extrinsics_file:=$(resolve_calib wrist-camera-extrinsics.json)"
     "grasp_close_margin_m:=0.009"
     "grasp_radial_offset_m:=0.0"
     "grasp_z_offset_m:=0.045"
@@ -47,12 +64,13 @@ ARGS=(
     "auto_home_after_transfer:=true"
     "enable_voice:=false"
     "enable_user_vision:=false"
-    "user_settings_file:=$PROJECT_DIR/build/cup-transfer-user-settings.json"
+    "user_settings_file:=$USER_SETTINGS"
     "user_settings_profile:=real_dual"
 )
 
-if [[ -f "$PROJECT_DIR/build/wrist-ibvs-calibration-45.json" ]]; then
-    ARGS+=("wrist_ibvs_steep_calibration_file:=$PROJECT_DIR/build/wrist-ibvs-calibration-45.json")
+STEEP_CAL="$(resolve_calib wrist-ibvs-calibration-45.json)"
+if [[ -f "$STEEP_CAL" ]]; then
+    ARGS+=("wrist_ibvs_steep_calibration_file:=$STEEP_CAL")
 fi
 
 exec ros2 launch rebotarm_assistive_sim cup_transfer.launch.py "${ARGS[@]}" "$@"
