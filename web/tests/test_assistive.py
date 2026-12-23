@@ -86,21 +86,33 @@ class AssistiveApiTests(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertTrue(data['success'])
 
-    def test_automatic_studio_hardware_release_prevents_conflict(self):
-        class FakeManagedBridge:
-            def __init__(self):
-                self.released = 0
+    def test_shared_hardware_launch_args_reuse_studio_driver(self):
+        root = server._assistive_module.resolve_assistive_root()
+        args = server._assistive_module.build_launch_args(
+            root,
+            execute_hardware=True,
+            vision_mode='dual',
+            arm_namespace='rebotarm_web_hardware',
+            overhead_cam='/dev/v4l/by-id/test-cam',
+        )
+        self.assertIn('execute_hardware:=true', args)
+        self.assertIn('arm_namespace:=rebotarm_web_hardware', args)
+        self.assertIn('camera_device:=/dev/v4l/by-id/test-cam', args)
+        self.assertIn('use_rviz:=false', args)
 
+        sim_args = server._assistive_module.build_launch_args(root, execute_hardware=False)
+        self.assertIn('execute_hardware:=false', sim_args)
+        self.assertIn('use_moveit:=true', sim_args)
+
+    def test_unconnected_global_hardware_refuses_assistive_start_with_clear_prompt(self):
+        class FakeUnconnectedHardware:
             def state(self):
-                return {'runtime': {'kind': 'hardware', 'status': 'running'}}
+                return {'runtime': {'managed': True, 'kind': 'hardware', 'status': 'stopped', 'domain_id': 188, 'namespace': 'rebotarm_web_hardware'}}
 
-            def release_hardware(self):
-                self.released += 1
-
-        fake_bridge = FakeManagedBridge()
-        session = server.AssistiveSession(fake_bridge, ('http://127.0.0.1:8088',))
-        session._release_studio_hardware()
-        self.assertEqual(fake_bridge.released, 1)
+        session = server.AssistiveSession(FakeUnconnectedHardware(), ('http://127.0.0.1:8088',))
+        with self.assertRaises(ValueError) as ctx:
+            session.start(vision_mode='dual')
+        self.assertIn('真机连接', str(ctx.exception))
 
 
 if __name__ == '__main__':

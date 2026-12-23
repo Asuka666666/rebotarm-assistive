@@ -1027,22 +1027,6 @@ class ManagedStudio(ManagedSimulation):
         self.prepare_switch() if self.target=='hardware' else None
         return self.hardware_state()
 
-    def release_hardware(self):
-        worker=self.switch_worker
-        if worker and worker.is_alive():
-            worker.join(timeout=25)
-        hw_status=self.hardware.runtime()['status']
-        if self.target=='hardware' or hw_status in ('starting','running','stopping'):
-            try:
-                self.prepare_switch()
-            except Exception:
-                pass
-            self.hardware.close()
-            with self.lock:
-                if not self.closing and self.target=='hardware':
-                    self.target='fake'
-                    self.switch_error=''
-
     def close(self):
         with self.lock:self.closing=True
         if self.switch_worker:self.switch_worker.join(timeout=25)
@@ -1068,6 +1052,7 @@ class WebServer(ThreadingHTTPServer):
             bridge.prepare_switch = self._prepare_switch
 
     def _prepare_switch(self):
+        self.assistive.close()
         self.features.stop_all()
         self.rviz.close()
         if self.rviz.worker and self.rviz.worker.is_alive():
@@ -1130,14 +1115,7 @@ class Handler(SimpleHTTPRequestHandler):
         if path == '/api/state':
             return self._json({**self.server.bridge.state(), 'rviz': self.server.rviz.state(), 'interaction': self.server.features.state()})
         if path == '/api/hardware':
-            if not isinstance(self.server.bridge,ManagedStudio):
-                return self._json({'available':False,'message':'当前服务未启用本机连接管理。'})
-            hw_state = self.server.bridge.hardware_state()
-            owned = self.server.assistive.owned_hardware_pids()
-            if owned and isinstance(hw_state.get('devices'), list):
-                for dev in hw_state['devices']:
-                    dev['owners'] = [pid for pid in dev.get('owners', []) if pid not in owned]
-            return self._json(hw_state)
+            return self._json(self.server.bridge.hardware_state() if isinstance(self.server.bridge,ManagedStudio) else {'available':False,'message':'当前服务未启用本机连接管理。'})
         if path == '/api/features':
             return self._json(self.server.features.state())
         if path in {'/api/assistive', '/api/assistive/rviz-session'}:
@@ -1213,8 +1191,6 @@ class Handler(SimpleHTTPRequestHandler):
                     raise BridgeError('当前服务未启用本机连接管理。',409)
                 if not isinstance(payload,dict) or set(payload)-({'device'} if path.endswith('/connect') else set()) or not isinstance(payload.get('device',''),str):
                     raise BridgeError('真机连接只接受列表中的串口设备，不接受其他启动参数。')
-                if path.endswith('/connect'):
-                    self.server.assistive.release_hardware()
                 result=(self.server.bridge.connect_hardware(payload.get('device','')) if path.endswith('/connect') else self.server.bridge.disconnect_hardware() if path.endswith('/disconnect') else self.server.bridge.switch_simulation())
                 return self._json({'success':True,**result})
             if path.startswith('/api/features/'):
@@ -1279,12 +1255,12 @@ class Handler(SimpleHTTPRequestHandler):
                 return self._json({'success': True, 'assistive': self.server.assistive.stop()})
             if path.endswith('/start'):
                 if set(payload) - {'target', 'mode'}:
-                    raise BridgeError('启动辅助抓杯仅接受 target 和 mode 参数。')
-                target = payload.get('target', 'sim')
+                    raise BridgeError('启动辅助抓杯仅接受 mode 参数。')
+                target = payload.get('target')
                 mode = payload.get('mode', 'dual')
-                if not isinstance(target, str) or not isinstance(mode, str):
-                    raise BridgeError('target 和 mode 必须为字符串。')
-                return self._json({'success': True, 'assistive': self.server.assistive.start(target, mode)})
+                if (target is not None and not isinstance(target, str)) or not isinstance(mode, str):
+                    raise BridgeError('参数类型无效。')
+                return self._json({'success': True, 'assistive': self.server.assistive.start(vision_mode=mode, target=target)})
             if path.endswith('/action'):
                 if set(payload) != {'action'} or not isinstance(payload.get('action'), str):
                     raise BridgeError('动作接口仅接受 action 名称。')

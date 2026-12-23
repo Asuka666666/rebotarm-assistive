@@ -4,6 +4,7 @@ if (page) {
 
   // Top bar & status elements
   const modeSelect = $('assistive-launch-mode');
+  const sharedNote = $('assistive-shared-note');
   const startBtn = $('assistive-start');
   const stopBtn = $('assistive-stop');
   const powerGroup = $('assistive-power-group');
@@ -107,6 +108,8 @@ if (page) {
   let graspSynced = false;
   let recommendedPitch = null;
   let paramTimers = {};
+  let userStopped = false;
+  let autoStarting = false;
 
   // Two-level single-switch scan state
   let scanEnabled = false;
@@ -249,11 +252,11 @@ if (page) {
   }
 
   function renderErrorBanner() {
-    const backendErr = state?.cup_status?.error_reason || state?.error || '';
+    const backendErr = state?.cup_status?.error_reason || state?.error || state?.notice || '';
     const msg = localError || backendErr;
     if (msg) {
       errorBanner.hidden = false;
-      errorBanner.textContent = `注意：${msg}`;
+      errorBanner.textContent = msg.startsWith('已检测') ? msg : `注意：${msg}`;
     } else {
       errorBanner.hidden = true;
       errorBanner.textContent = '';
@@ -289,16 +292,18 @@ if (page) {
   }
 
   function formatTarget(s) {
-    if (!s || s.status === 'stopped') return '待启动';
-    const modeState = s.mode_state || {};
-    if (modeState.switching) return '切换运行模式中…';
-    const arm = s.arm_status;
-    const hw = Boolean(s.cup_status?.hardware_mode || arm?.mode === 'hardware' || (modeState.target || s.target) === 'real' && s.cup_status?.hardware_mode !== false);
-    if (s.cup_status?.hardware_mode || arm?.mode === 'hardware') {
-      const power = arm ? (arm.enabled ? '已使能' : '已失能') : '';
-      return `真机${power ? ' · ' + power : ''}`;
+    if (!s) return '待启动';
+    const shared = s.shared_connection || {};
+    if (s.status !== 'running' && s.status !== 'starting') {
+      if (shared.hardware_connected) return '共用全站真机（待加载）';
+      if (shared.kind === 'hardware') return '全站真机未连接';
+      return '跟随全站仿真（待加载）';
     }
-    if (hw && !s.cup_status) return '真机检测中…';
+    const arm = s.arm_status;
+    if (s.attached_mode === 'hardware' || s.cup_status?.hardware_mode || arm?.mode === 'hardware') {
+      const power = arm ? (arm.enabled ? '已使能' : '已失能') : '';
+      return `共用真机${power ? ' · ' + power : ''}`;
+    }
     return '纯仿真 · MuJoCo';
   }
 
@@ -730,18 +735,32 @@ if (page) {
     const status = state.status || 'stopped';
     const running = status === 'running';
     const active = status === 'starting' || status === 'running' || status === 'stopping';
-    const switching = Boolean(state.mode_state?.switching);
-    const ready = running && state.bridge_ready && !switching;
-    const isHardware = Boolean(state.cup_status?.hardware_mode || state.arm_status?.mode === 'hardware');
+    const shared = state.shared_connection || {};
+    const ready = running && state.bridge_ready;
+    const isHardware = Boolean(state.attached_mode === 'hardware' || state.cup_status?.hardware_mode || state.arm_status?.mode === 'hardware');
     const holdingMouth = Boolean(state.cup_status?.holding_at_mouth);
+    const globalHwUnconnected = shared.kind === 'hardware' && !shared.hardware_connected;
 
-    statStatus.textContent = switching ? '模式切换中…' : (STATUS_TEXT[status] || status);
+    statStatus.textContent = STATUS_TEXT[status] || status;
     statTarget.textContent = formatTarget(state);
     statPhase.textContent = formatPhase(state);
     statLlm.textContent = formatLlmCard(state);
 
+    if (sharedNote) {
+      if (shared.hardware_connected) {
+        sharedNote.textContent = shared.overhead_camera_found
+          ? `已复用全站真机连接（/${shared.namespace} · 域 ${shared.domain_id}），无需重复连接真机。`
+          : `已复用全站真机连接（/${shared.namespace}），但未检测到顶部标定相机（JYU2C），当前自动回退为仿真场景。`;
+      } else if (shared.kind === 'hardware') {
+        sharedNote.textContent = '当前全站目标为真机但尚未连接，请在页面顶部「真机连接」完成连接，或先切换回仿真。';
+      } else {
+        sharedNote.textContent = '当前自动跟随全站仿真模式（MuJoCo + MoveIt 2）；顶部连接真机后，本页会自动共用该真机连接。';
+      }
+    }
+
     modeSelect.disabled = active || busyRequest;
-    startBtn.disabled = active || busyRequest || !state.available;
+    startBtn.disabled = active || busyRequest || !state.available || globalHwUnconnected || Boolean(shared.switching_to);
+    startBtn.textContent = shared.hardware_connected ? '启动辅助抓杯（共用真机）' : '启动辅助抓杯（仿真）';
     stopBtn.disabled = !active || status === 'stopping' || busyRequest;
 
     powerGroup.hidden = !isHardware;
@@ -756,46 +775,14 @@ if (page) {
     llmCancel.hidden = !llmBusy;
     promptChips.forEach(chip => { chip.disabled = !ready || busyRequest; });
 
-    const modeActions = new Set(['switch_simulation', 'connect_hardware_dual', 'connect_hardware_overhead']);
-    const curVision = (state.mode_state?.vision_mode || state.vision_mode || 'dual');
     actionButtons.forEach(btn => {
       const act = btn.dataset.assistiveAction;
       if (act === 'safety_stop') {
         btn.disabled = !(running && state.bridge_ready);
-      } else if (modeActions.has(act)) {
-        btn.disabled = !state.available || busyRequest || switching || status === 'starting' || status === 'stopping';
-        const isCur = running && (
-          (act === 'switch_simulation' && !isHardware) ||
-          (act === 'connect_hardware_dual' && isHardware && curVision === 'dual') ||
-          (act === 'connect_hardware_overhead' && isHardware && curVision === 'overhead')
-        );
-        btn.classList.toggle('button-green', isCur);
       } else {
         btn.disabled = !ready || busyRequest;
       }
     });
-
-    if (location.hash === '#assistive') {
-      const runtimeBar = $('runtime-bar');
-      if (runtimeBar) runtimeBar.hidden = true;
-      const topMode = $('mode-label');
-      if (topMode) {
-        topMode.textContent = !running ? (status === 'starting' ? '辅助系统启动中' : '辅助系统待启动')
-          : (isHardware ? '辅助真机已连接' : '辅助纯仿真运行中');
-      }
-      const topConnect = $('connect-button');
-      if (topConnect) {
-        topConnect.disabled = !state.available || busyRequest || switching || status === 'starting' || status === 'stopping';
-        const label = (running && isHardware) ? '真机已连接 · 切仿真' : '连接真机（辅助系统）';
-        const span = topConnect.querySelector('span') || topConnect;
-        if (topConnect.querySelector('svg')) {
-          const svgHtml = topConnect.querySelector('i')?.outerHTML || '';
-          topConnect.innerHTML = `${svgHtml}${label}`;
-        } else {
-          span.textContent = label;
-        }
-      }
-    }
 
     allInputs.forEach(input => {
       if (!input) return;
@@ -857,6 +844,18 @@ if (page) {
     try {
       state = await api();
       render();
+      // Auto-attach to the webpage's shared global connection when the user visits #assistive.
+      const shared = state.shared_connection || {};
+      const globalReady = shared.hardware_connected || (shared.kind === 'fake' && shared.status === 'running');
+      if (location.hash === '#assistive' && !userStopped && !autoStarting && !busyRequest &&
+          state.available && state.status === 'stopped' && globalReady && !shared.switching_to) {
+        autoStarting = true;
+        try {
+          await startSessionWith(modeSelect.value || 'dual');
+        } finally {
+          autoStarting = false;
+        }
+      }
     } catch (error) {
       rvizBadge.textContent = '连接失败';
       setPlaceholder('无法连接本机工作台服务', error.message, false);
@@ -927,24 +926,20 @@ if (page) {
     await refresh();
   }
 
-  async function startSessionWith(target, mode) {
+  async function startSessionWith(mode) {
     if (busyRequest) return;
-    if (target === 'real' &&
-        !window.confirm('即将以真机优先模式启动辅助抓杯系统（若基础工作台已占用串口将自动切换移交）。请确认 24V 电源、USB 串口及所需相机已就绪，且桌面安全。')) {
-      return;
-    }
+    userStopped = false;
     busyRequest = true;
     localError = '';
     graspSynced = false;
-    modeSelect.value = `${target}:${mode}`;
-    actionFeedback.textContent = target === 'real'
-      ? '正在自动移交串口并连接 B601 DM 真机与相机…'
-      : '正在启动辅助抓杯纯仿真系统…';
+    actionFeedback.textContent = state?.shared_connection?.hardware_connected
+      ? '正在复用全站真机连接并启动辅助抓杯与相机…'
+      : '正在启动辅助抓杯仿真（MuJoCo + MoveIt 2）…';
     render();
     try {
-      const result = await post('/start', {target, mode});
+      const result = await post('/start', {mode});
       state = result.assistive;
-      actionFeedback.textContent = '正在加载三维仿真、MoveIt 2 与相机通道…';
+      actionFeedback.textContent = '正在加载纯三维画面、MoveIt 2 与相机通道…';
     } catch (error) {
       localError = error.message;
       actionFeedback.textContent = `启动失败：${error.message}`;
@@ -957,15 +952,15 @@ if (page) {
 
   // Event bindings
   startBtn.addEventListener('click', () => {
-    const [target, mode] = modeSelect.value.split(':');
-    startSessionWith(target, mode);
+    startSessionWith(modeSelect.value || 'dual');
   });
 
   stopBtn.addEventListener('click', async () => {
     if (busyRequest) return;
+    userStopped = true;
     busyRequest = true;
     localError = '';
-    actionFeedback.textContent = '正在停止辅助抓杯系统…';
+    actionFeedback.textContent = '正在停止辅助抓杯（不影响全站真机/仿真连接）…';
     render();
     try {
       const result = await post('/stop', {});
@@ -995,20 +990,6 @@ if (page) {
   actionButtons.forEach(btn => {
     btn.addEventListener('click', () => {
       const action = btn.dataset.assistiveAction;
-      const status = state?.status || 'stopped';
-      const notRunning = status === 'stopped' || status === 'error';
-      if (notRunning && action === 'switch_simulation') {
-        startSessionWith('sim', 'dual');
-        return;
-      }
-      if (notRunning && action === 'connect_hardware_dual') {
-        startSessionWith('real', 'dual');
-        return;
-      }
-      if (notRunning && action === 'connect_hardware_overhead') {
-        startSessionWith('real', 'overhead');
-        return;
-      }
       if (action === 'safety_stop') {
         runAction('safety_stop', true);
       } else if (PARAM_ACTION_BUILDERS[action]) {
@@ -1017,22 +998,6 @@ if (page) {
         runAction(action);
       }
     });
-  });
-
-  window.addEventListener('rebotarm-assistive-connect', () => {
-    if (location.hash !== '#assistive' || busyRequest) return;
-    const status = state?.status || 'stopped';
-    const isHardware = Boolean(state?.cup_status?.hardware_mode || state?.arm_status?.mode === 'hardware');
-    const selectedVision = (modeSelect.value.split(':')[1]) || 'dual';
-    if (status === 'stopped' || status === 'error') {
-      startSessionWith('real', selectedVision);
-    } else if (status === 'running') {
-      if (isHardware) {
-        runAction('switch_simulation');
-      } else {
-        runAction(selectedVision === 'overhead' ? 'connect_hardware_overhead' : 'connect_hardware_dual');
-      }
-    }
   });
 
   // Live parameter auto-sync on user edits

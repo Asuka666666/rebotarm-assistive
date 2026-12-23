@@ -1,4 +1,11 @@
-"""Manage the chromeless 3D simulation + native web camera & control session for rebotarm-assistive."""
+"""Manage the chromeless 3D simulation + native web camera & control session for rebotarm-assistive.
+
+Reuses the workbench's single global hardware/simulation connection:
+- When the workbench is connected to real DM hardware (domain 188, /rebotarm_web_hardware),
+  assistive cup transfer attaches directly to that already-running /reBotArmController
+  without opening a second driver or conflicting on the USB serial port.
+- When the workbench is in simulation mode, assistive runs isolated MuJoCo + MoveIt 2 (domain 205).
+"""
 from __future__ import annotations
 
 import base64
@@ -20,7 +27,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = ROOT / 'web/.rviz-runtime'
 BRIDGE_SCRIPT = Path(__file__).resolve().with_name('assistive_ros_bridge.py')
-ASSISTIVE_DOMAIN_ID = 205
+ASSISTIVE_SIM_DOMAIN_ID = 205
 DISPLAY_WIDTH = 1280
 DISPLAY_HEIGHT = 800
 CAMERA_NAMES = ('user', 'overhead', 'wrist')
@@ -44,9 +51,6 @@ ALLOWED_ACTIONS = frozenset({
     'pour_ab',
     'pour_ba',
     'randomize_scene',
-    'switch_simulation',
-    'connect_hardware_dual',
-    'connect_hardware_overhead',
     'voice_listen',
     'voice_listen_llm',
     'voice_toggle_continuous',
@@ -55,8 +59,6 @@ ALLOWED_ACTIONS = frozenset({
     'llm_cancel',
     'llm_confirm',
 })
-
-HARDWARE_ACTIONS = frozenset({'connect_hardware_dual', 'connect_hardware_overhead'})
 
 
 def resolve_assistive_root() -> Path | None:
@@ -67,9 +69,97 @@ def resolve_assistive_root() -> Path | None:
     candidates.append(ROOT)
     candidates.append(Path('/home/syh/project'))
     for path in candidates:
-        if (path / 'scripts/start_cup_transfer.sh').is_file() and (path / 'scripts/cup_transfer_launcher.py').is_file():
+        if (path / 'src/rebotarm_assistive_sim/launch/cup_transfer.launch.py').is_file():
             return path.resolve()
     return None
+
+
+def find_overhead_camera() -> str:
+    by_id = Path('/dev/v4l/by-id')
+    if not by_id.is_dir():
+        return ''
+    for candidate in sorted(by_id.glob('*JYU2C*video-index0')):
+        if candidate.exists():
+            return str(candidate)
+    return ''
+
+
+def _resolve_calibration_file(project_root: Path, filename: str) -> Path:
+    local_path = project_root / 'build' / filename
+    if local_path.is_file():
+        return local_path
+    default_path = project_root / 'config/calibration' / filename
+    if default_path.is_file():
+        return default_path
+    return local_path
+
+
+def _ensure_user_settings_file(project_root: Path) -> Path:
+    settings_path = project_root / 'build/cup-transfer-user-settings.json'
+    if not settings_path.is_file():
+        default_settings = project_root / 'config/calibration/cup-transfer-user-settings.json'
+        if default_settings.is_file():
+            try:
+                settings_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(default_settings, settings_path)
+            except Exception:
+                return default_settings
+    return settings_path
+
+
+def build_launch_args(
+    project_root: Path,
+    *,
+    execute_hardware: bool,
+    vision_mode: str = 'dual',
+    arm_namespace: str = 'rebotarm_web_hardware',
+    overhead_cam: str = '',
+) -> list[str]:
+    settings_file = _ensure_user_settings_file(project_root)
+    if not execute_hardware:
+        return [
+            'execute_hardware:=false',
+            'sync_hardware:=false',
+            'auto_start:=false',
+            'use_rviz:=false',
+            'use_moveit:=true',
+            'auto_home_after_transfer:=true',
+            f'user_settings_file:={settings_file}',
+            'user_settings_profile:=sim',
+        ]
+    profile = 'real_dual' if vision_mode == 'dual' else 'real_overhead'
+    ns = arm_namespace.strip('/') or 'rebotarm_web_hardware'
+    args = [
+        'execute_hardware:=true',
+        'sync_hardware:=true',
+        f'arm_namespace:={ns}',
+        'auto_start:=false',
+        'use_rviz:=false',
+        'use_moveit:=true',
+        f'camera_device:={overhead_cam}',
+        f'calibration_file:={_resolve_calibration_file(project_root, "overhead-table-calibration-current.json")}',
+        f'aruco_layout_file:={_resolve_calibration_file(project_root, "aruco_table_layout.json")}',
+        'grasp_close_margin_m:=0.009',
+        'grasp_radial_offset_m:=0.0',
+        'allow_soft_cup_grasp:=true',
+        'auto_home_after_transfer:=true',
+        f'user_settings_file:={settings_file}',
+        f'user_settings_profile:={profile}',
+    ]
+    if vision_mode == 'dual':
+        args += [
+            'wrist_camera_device:=auto',
+            f'wrist_ibvs_calibration_file:={_resolve_calibration_file(project_root, "wrist-ibvs-calibration.json")}',
+            'grasp_z_offset_m:=0.045',
+            'place_z_offset_m:=0.037',
+            'pour_radial_offset_m:=-0.015',
+        ]
+        steep_cal = _resolve_calibration_file(project_root, 'wrist-ibvs-calibration-45.json')
+        if steep_cal.is_file():
+            args.append(f'wrist_ibvs_steep_calibration_file:={steep_cal}')
+        wrist_ext = _resolve_calibration_file(project_root, 'wrist-camera-extrinsics.json')
+        args.append(f'wrist_extrinsics_file:={wrist_ext}')
+    return args
 
 
 def available_port() -> int:
@@ -86,7 +176,6 @@ def binary(name: str) -> str | None:
 def build_pure_3d_rviz_config(project_root: Path) -> dict:
     source = project_root / 'src/rebotarm_assistive_sim/rviz/cup_transfer.rviz'
     config = yaml.safe_load(source.read_text(encoding='utf-8'))
-    # Strip all Qt panels; only render the 3D scene viewport.
     config['Panels'] = []
     config['Window Geometry'] = {
         'Width': DISPLAY_WIDTH,
@@ -109,13 +198,16 @@ class AssistiveSession:
         self.stop_event = threading.Event()
         self.worker: threading.Thread | None = None
         self.processes: list[subprocess.Popen] = []
-        self.launcher_proc: subprocess.Popen | None = None
+        self.launch_proc: subprocess.Popen | None = None
         self.rviz_proc: subprocess.Popen | None = None
         self.ros_bridge_proc: subprocess.Popen | None = None
         self.pending_replies: dict[str, tuple[threading.Event, dict]] = {}
         self.status = 'stopped'
         self.error = ''
-        self.target = 'sim'
+        self.notice = ''
+        self.attached_mode = 'sim'  # 'hardware' | 'sim'
+        self.active_domain_id = ASSISTIVE_SIM_DOMAIN_ID
+        self.active_arm_namespace = ''
         self.vision_mode = 'dual'
         self.ws_port: int | None = None
         self.password: str | None = None
@@ -134,65 +226,30 @@ class AssistiveSession:
     def _display_available(self) -> bool:
         return bool(binary('Xvfb') and binary('x11vnc'))
 
-    def _studio_hardware_active(self) -> bool:
+    def shared_connection(self) -> dict:
         try:
-            state = self.bridge.state()
-            runtime = state.get('runtime', {})
-            return runtime.get('kind') == 'hardware' and runtime.get('status') in ('starting', 'running')
+            st = self.bridge.state()
         except Exception:
-            return False
-
-    def _release_studio_hardware(self):
-        release = getattr(self.bridge, 'release_hardware', None)
-        if callable(release):
-            self._append_log('[工作台] 正在自动释放基础工作台占用的真机连接…')
-            release()
-        elif self._studio_hardware_active():
-            raise ValueError('工作台「真机连接」正在占用机械臂，请先断开后再启动辅助系统真机模式。')
-
-    def owned_hardware_pids(self) -> set[int]:
-        pids: set[int] = set()
-        pid_file = Path(f'/tmp/rebotarm_driver_domain_{ASSISTIVE_DOMAIN_ID}.pid')
-        if pid_file.is_file():
-            try:
-                drv_pid = int(pid_file.read_text(encoding='utf-8').strip())
-                pids.add(drv_pid)
-                out = subprocess.run(
-                    ['pgrep', '-P', str(drv_pid)], capture_output=True, text=True, timeout=1.0
-                ).stdout
-                for line in out.splitlines():
-                    if line.strip().isdigit():
-                        pids.add(int(line.strip()))
-            except Exception:
-                pass
-        return pids
-
-    def release_hardware(self):
-        with self.lock:
-            status = self.status
-            mode_target = (self.mode_state or {}).get('target') or self.target
-            hw_active = bool(
-                (self.cup_status and self.cup_status.get('hardware_mode'))
-                or (self.arm_status and self.arm_status.get('mode') == 'hardware')
-                or mode_target == 'real'
-            )
-        if status == 'starting' and hw_active:
-            self.close()
-            return
-        if status == 'running' and hw_active:
-            try:
-                self._send_bridge_request({'op': 'action', 'action': 'switch_simulation'}, timeout=20.0)
-            except Exception:
-                self.close()
-                return
-            deadline = time.monotonic() + 12.0
-            while time.monotonic() < deadline:
-                if not self.owned_hardware_pids():
-                    with self.lock:
-                        self.target = 'sim'
-                    return
-                time.sleep(0.2)
-            self.close()
+            st = {}
+        rt = st.get('runtime', {}) if isinstance(st, dict) else {}
+        kind = rt.get('kind', 'fake')
+        status = rt.get('status', 'stopped')
+        switching_to = rt.get('switching_to')
+        namespace = str(rt.get('namespace') or st.get('namespace') or 'rebotarm_web').strip('/')
+        domain_id = int(rt.get('domain_id') or 187)
+        hw_connected = kind == 'hardware' and status == 'running' and not switching_to
+        overhead_cam = find_overhead_camera()
+        return {
+            'managed': bool(rt.get('managed', False)),
+            'kind': kind,
+            'status': status,
+            'switching_to': switching_to,
+            'namespace': namespace,
+            'domain_id': domain_id,
+            'hardware_connected': hw_connected,
+            'overhead_camera': overhead_cam,
+            'overhead_camera_found': bool(overhead_cam),
+        }
 
     def _reset_telemetry_locked(self):
         self.cup_status = None
@@ -213,6 +270,7 @@ class AssistiveSession:
             return cam['seq'], cam['jpeg'], active
 
     def state(self, credentials: bool = False) -> dict:
+        shared = self.shared_connection()
         with self.lock:
             now = time.monotonic()
             project_ready = bool(self.project_root and (self.project_root / 'install/setup.bash').is_file())
@@ -230,11 +288,15 @@ class AssistiveSession:
                 'project_ready': project_ready,
                 'display_available': self._display_available(),
                 'project_root': str(self.project_root) if self.project_root else '',
-                'domain_id': ASSISTIVE_DOMAIN_ID,
+                'domain_id': self.active_domain_id,
                 'status': self.status,
                 'error': self.error,
-                'target': self.target,
+                'notice': self.notice,
+                'target': 'real' if self.attached_mode == 'hardware' else 'sim',
+                'attached_mode': self.attached_mode,
+                'arm_namespace': self.active_arm_namespace,
                 'vision_mode': self.vision_mode,
+                'shared_connection': shared,
                 'generation': self.generation,
                 'rviz_ready': self.rviz_ready,
                 'bridge_ready': self.bridge_ready,
@@ -253,24 +315,49 @@ class AssistiveSession:
                 result.update(ws_port=self.ws_port, password=self.password)
             return result
 
-    def start(self, target: str = 'sim', vision_mode: str = 'dual') -> dict:
-        if target not in ('sim', 'real'):
-            raise ValueError('启动目标仅支持 sim（纯仿真）或 real（真机优先）。')
+    def start(self, vision_mode: str = 'dual', target: str | None = None) -> dict:
         if vision_mode not in ('dual', 'overhead'):
-            raise ValueError('视觉模式仅支持 dual（双相机）或 overhead（纯顶视）。')
-        if target == 'real':
-            self._release_studio_hardware()
+            raise ValueError('相机方案仅支持 dual（双相机）或 overhead（单相机纯顶视）。')
+        if target is not None and target not in ('auto', 'sim', 'real'):
+            raise ValueError('启动模式参数无效。')
+
+        shared = self.shared_connection()
+        if shared['switching_to']:
+            raise ValueError('工作台正在切换真机/仿真连接，请等待切换完成后再启动。')
+
+        execute_hardware = False
+        domain_id = ASSISTIVE_SIM_DOMAIN_ID
+        arm_namespace = ''
+        overhead_cam = ''
+        notice = ''
+
+        if shared['kind'] == 'hardware':
+            if not shared['hardware_connected']:
+                raise ValueError('当前工作台目标为真机但尚未连接，请先点击顶部「真机连接」连接一次，全站即可共用真机。')
+            overhead_cam = shared['overhead_camera']
+            if overhead_cam:
+                execute_hardware = True
+                domain_id = shared['domain_id']
+                arm_namespace = shared['namespace']
+            else:
+                execute_hardware = False
+                domain_id = ASSISTIVE_SIM_DOMAIN_ID
+                notice = '已检测到全站真机已连接，但未检测到顶部标定相机（JYU2C），当前自动以仿真场景运行；接好顶部相机后重新启动即可直接共用真机。'
+
         with self.lock:
             if not self.project_root or not (self.project_root / 'install/setup.bash').is_file():
                 raise ValueError('未找到已构建的辅助抓杯项目工作空间（/home/syh/project）。')
             if not self._display_available():
-                raise ValueError('RViz 网页显示依赖尚未安装，请先运行 web/setup_rviz.py。')
+                raise ValueError('三维画面显示依赖尚未安装，请先运行 web/setup_rviz.py。')
             if self.status in ('starting', 'running', 'stopping'):
                 return self.state()
             self.stop_event.clear()
             self.status = 'starting'
             self.error = ''
-            self.target = target
+            self.notice = notice
+            self.attached_mode = 'hardware' if execute_hardware else 'sim'
+            self.active_domain_id = domain_id
+            self.active_arm_namespace = arm_namespace
             self.vision_mode = vision_mode
             self.rviz_ready = False
             self.bridge_ready = False
@@ -279,7 +366,7 @@ class AssistiveSession:
             self.generation += 1
             self.worker = threading.Thread(
                 target=self._run,
-                args=(target, vision_mode),
+                args=(execute_hardware, vision_mode, domain_id, arm_namespace, overhead_cam),
                 name='assistive-web-session',
                 daemon=True,
             )
@@ -412,10 +499,7 @@ class AssistiveSession:
     def trigger_action(self, action: str) -> dict:
         if action not in ALLOWED_ACTIONS:
             raise ValueError(f'不支持的操作：{action}')
-        if action in HARDWARE_ACTIONS:
-            self._release_studio_hardware()
-        timeout = 30.0 if action in HARDWARE_ACTIONS or action == 'switch_simulation' else 15.0
-        return self._send_bridge_request({'op': 'action', 'action': action}, timeout=timeout)
+        return self._send_bridge_request({'op': 'action', 'action': action}, timeout=15.0)
 
     def update_parameters(self, params: dict) -> dict:
         if not isinstance(params, dict) or not params or len(params) > 25:
@@ -461,7 +545,7 @@ class AssistiveSession:
             except Exception:
                 pass
 
-    def _run(self, target: str, vision_mode: str):
+    def _run(self, execute_hardware: bool, vision_mode: str, domain_id: int, arm_namespace: str, overhead_cam: str):
         failure = ''
         cache = Path(os.environ.get('XDG_CACHE_HOME', Path.home() / '.cache')) / 'rebotarm-studio'
         cache.mkdir(parents=True, exist_ok=True)
@@ -489,7 +573,7 @@ class AssistiveSession:
                     DISPLAY=display,
                     XAUTHORITY=str(auth),
                     QT_QPA_PLATFORM='xcb',
-                    ROS_DOMAIN_ID=str(ASSISTIVE_DOMAIN_ID),
+                    ROS_DOMAIN_ID=str(domain_id),
                     ROS_AUTOMATIC_DISCOVERY_RANGE='LOCALHOST',
                     ROS_LOCALHOST_ONLY='1',
                     PYTHONUNBUFFERED='1',
@@ -586,24 +670,40 @@ class AssistiveSession:
                 )
                 self.rviz_proc = rviz_proc
 
-                self._append_log(f'[工作台] 正在启动辅助抓杯后台节点 ({target} / {vision_mode}，ROS 域 {ASSISTIVE_DOMAIN_ID})…')
-                launcher = self._spawn(
-                    [
-                        '/usr/bin/bash',
-                        str(self.project_root / 'scripts/start_cup_transfer.sh'),
-                        '--mode', vision_mode,
-                        f'--{target}',
-                        'use_rviz:=false',
-                    ],
+                launch_args = build_launch_args(
+                    self.project_root,
+                    execute_hardware=execute_hardware,
+                    vision_mode=vision_mode,
+                    arm_namespace=arm_namespace,
+                    overhead_cam=overhead_cam,
+                )
+                if execute_hardware:
+                    self._append_log(
+                        f'[工作台] 直接复用全站真机连接 /{arm_namespace}（ROS 域 {domain_id}，{vision_mode} 相机，顶部相机 {overhead_cam}）…'
+                    )
+                else:
+                    self._append_log(f'[工作台] 正在启动辅助抓杯纯仿真（MuJoCo + MoveIt 2，ROS 域 {domain_id}）…')
+
+                launch_cmd = (
+                    'export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"; '
+                    'unset CONDA_PREFIX CONDA_DEFAULT_ENV CONDA_PROMPT_MODIFIER CONDA_SHLVL; '
+                    'source /opt/ros/jazzy/setup.bash; '
+                    'source "$1/install/setup.bash"; '
+                    'export PYTHONPATH="$1/build/cup-physics-deps${PYTHONPATH:+:$PYTHONPATH}"; '
+                    'shift; '
+                    'exec ros2 launch rebotarm_assistive_sim cup_transfer.launch.py "$@"'
+                )
+                launch_proc = self._spawn(
+                    ['/usr/bin/bash', '-ec', launch_cmd, '_', str(self.project_root), *launch_args],
                     project_env,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     cwd=str(self.project_root),
                 )
-                self.launcher_proc = launcher
+                self.launch_proc = launch_proc
                 threading.Thread(
                     target=self._tail_stream,
-                    args=(launcher.stdout, logfile),
+                    args=(launch_proc.stdout, logfile),
                     name='assistive-log-tail',
                     daemon=True,
                 ).start()
@@ -640,15 +740,15 @@ class AssistiveSession:
                     ).stdout,
                     35,
                     '纯三维仿真画面启动',
-                    watched=(xvfb, x11vnc, ws, rviz_proc, launcher),
+                    watched=(xvfb, x11vnc, ws, rviz_proc, launch_proc),
                 )
                 with self.lock:
                     self.rviz_ready = True
                     self.status = 'running'
-                self._append_log('[工作台] 纯三维仿真画面、相机流与网页控制台已就绪。')
+                self._append_log('[工作台] 辅助抓杯系统已就绪。')
 
                 while not self.stop_event.wait(0.5):
-                    if launcher.poll() is not None:
+                    if launch_proc.poll() is not None:
                         raise RuntimeError('辅助抓杯后台进程已退出，请点击重新启动或查看日志。')
                     if rviz_proc.poll() is not None:
                         raise RuntimeError('三维仿真渲染进程已退出，请重新启动。')
@@ -667,18 +767,18 @@ class AssistiveSession:
                         box['message'] = '辅助系统已停止。'
                         event.set()
                     self.pending_replies.clear()
-                if self.launcher_proc is not None:
-                    self._terminate_process_group(self.launcher_proc, grace_sec=6.0)
+                if self.launch_proc is not None:
+                    self._terminate_process_group(self.launch_proc, grace_sec=5.0)
                 if self.rviz_proc is not None:
                     self._terminate_process_group(self.rviz_proc, grace_sec=2.5)
                 if self.ros_bridge_proc is not None:
                     self._terminate_process_group(self.ros_bridge_proc, grace_sec=2.0)
                 for proc in reversed(self.processes):
-                    if proc in (self.launcher_proc, self.rviz_proc, self.ros_bridge_proc):
+                    if proc in (self.launch_proc, self.rviz_proc, self.ros_bridge_proc):
                         continue
                     self._terminate_process_group(proc, grace_sec=2.0)
                 self.processes.clear()
-                self.launcher_proc = None
+                self.launch_proc = None
                 self.rviz_proc = None
                 self.ros_bridge_proc = None
                 with self.lock:

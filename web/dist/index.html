@@ -61,18 +61,17 @@
         <div id="assistive-error-banner" class="assistive-error-banner" hidden role="alert"></div>
         <section class="panel assistive-bar">
           <div class="assistive-bar-info">
-            <span class="tiny-badge">PURE 3D + WEB CONSOLE</span>
+            <span class="tiny-badge">SHARED CONNECTION · PURE 3D</span>
             <h2>辅助抓杯、双杯倒水与本地大模型控制台</h2>
-            <p>已去除全部 Qt 界面：上方仅保留纯净三维仿真画面与实时摄像头画面，全部控制与微调参数均集成于网页。</p>
+            <p id="assistive-shared-note">自动共用网页顶部当前的仿真或真机连接，无需重复连接真机。</p>
           </div>
           <div class="assistive-bar-controls">
-            <select id="assistive-launch-mode" aria-label="启动模式">
-              <option value="sim:dual" selected>纯仿真 · MuJoCo + MoveIt 2</option>
-              <option value="real:dual">真机优先 · 双相机（顶视 + 腕部）</option>
-              <option value="real:overhead">真机优先 · 单相机（纯顶视）</option>
+            <select id="assistive-launch-mode" aria-label="真机视觉方案">
+              <option value="dual" selected>真机相机：双相机（顶视 + 腕部 IBVS）</option>
+              <option value="overhead">真机相机：单相机（纯顶视 ArUco）</option>
             </select>
-            <button id="assistive-start" class="button button-dark"><i data-icon="play"></i>启动辅助系统</button>
-            <button id="assistive-stop" class="button" disabled><i data-icon="stop"></i>停止系统</button>
+            <button id="assistive-start" class="button button-dark"><i data-icon="play"></i>启动辅助抓杯</button>
+            <button id="assistive-stop" class="button" disabled><i data-icon="stop"></i>停止</button>
             <button type="button" class="button assistive-danger" data-assistive-action="safety_stop" disabled>软件急停</button>
             <button type="button" class="button" data-assistive-action="safety_release" disabled>解除锁止</button>
             <button type="button" class="button" data-assistive-action="home" disabled>机械臂归位</button>
@@ -90,9 +89,6 @@
             <div class="panel-heading">
               <div><h2><span class="green-square"></span>三维仿真画面（MuJoCo + MoveIt 2）</h2><p>无边框纯三维画布 · 鼠标拖动旋转/缩放，可直接拖拽杯子、托盘与假人</p></div>
               <div class="assistive-mode-pills">
-                <button type="button" class="button" data-assistive-action="switch_simulation" disabled>切纯仿真</button>
-                <button type="button" class="button" data-assistive-action="connect_hardware_dual" disabled>切双相机真机</button>
-                <button type="button" class="button" data-assistive-action="connect_hardware_overhead" disabled>切顶视真机</button>
                 <span id="assistive-power-group" class="assistive-power-group" hidden>
                   <button type="button" class="button button-green" data-assistive-action="enable" disabled>电机使能</button>
                   <button type="button" class="button assistive-danger" data-assistive-action="disable" disabled>电机失能</button>
