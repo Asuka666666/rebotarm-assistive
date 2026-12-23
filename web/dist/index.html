@@ -58,20 +58,24 @@
         <section class="panel feature-input"><h2>文字指令与 MCP</h2><p id="agent-feedback">开启后，可直接输入动作指令；本地 MCP 提供项目的状态查询工具。</p><form id="feature-text-form"><input id="feature-text" aria-label="文字动作指令" maxlength="200" placeholder="例如：画爱心" disabled><button class="button button-dark" id="feature-text-send" disabled>执行</button></form></section></div>
       </section>
       <section id="page-assistive" class="page" aria-label="辅助抓杯与大模型">
+        <div id="assistive-error-banner" class="assistive-error-banner" hidden role="alert"></div>
         <section class="panel assistive-bar">
           <div class="assistive-bar-info">
-            <span class="tiny-badge">REBOTARM-ASSISTIVE</span>
-            <h2>抓杯递水、双杯倒水与本地大模型控制</h2>
-            <p>运行独立 MuJoCo + MoveIt 2 + RViz 2 辅助服务项目（ROS 域 205），支持仿真/真机同窗口切换与 Ollama 自然语言指令。</p>
+            <span class="tiny-badge">PURE 3D + WEB CONSOLE</span>
+            <h2>辅助抓杯、双杯倒水与本地大模型控制台</h2>
+            <p>已去除全部 Qt 界面：上方仅保留纯净三维仿真画面与实时摄像头画面，全部控制与微调参数均集成于网页。</p>
           </div>
           <div class="assistive-bar-controls">
             <select id="assistive-launch-mode" aria-label="启动模式">
-              <option value="sim:dual" selected>纯仿真 · MuJoCo + MoveIt 2 + RViz</option>
-              <option value="real:dual">真机优先 · 双相机（无硬件自动回退仿真）</option>
-              <option value="real:overhead">真机优先 · 纯顶视单相机</option>
+              <option value="sim:dual" selected>纯仿真 · MuJoCo + MoveIt 2</option>
+              <option value="real:dual">真机优先 · 双相机（顶视 + 腕部）</option>
+              <option value="real:overhead">真机优先 · 单相机（纯顶视）</option>
             </select>
             <button id="assistive-start" class="button button-dark"><i data-icon="play"></i>启动辅助系统</button>
             <button id="assistive-stop" class="button" disabled><i data-icon="stop"></i>停止系统</button>
+            <button type="button" class="button assistive-danger" data-assistive-action="safety_stop" disabled>软件急停</button>
+            <button type="button" class="button" data-assistive-action="safety_release" disabled>解除锁止</button>
+            <button type="button" class="button" data-assistive-action="home" disabled>机械臂归位</button>
           </div>
         </section>
         <div class="stats-row assistive-stats">
@@ -80,74 +84,222 @@
           <article class="stat"><span class="stat-icon" data-icon="target"></span><div><small>任务阶段</small><strong id="assistive-stat-phase">—</strong></div><span class="stat-aside">MOVEIT</span></article>
           <article class="stat"><span class="stat-icon" data-icon="code"></span><div><small>本地大模型</small><strong id="assistive-stat-llm">未运行</strong></div><span class="stat-aside">OLLAMA</span></article>
         </div>
-        <div class="assistive-workbench">
+
+        <div class="assistive-visual-row">
           <section class="panel viewer-panel assistive-viewer-panel">
             <div class="panel-heading">
-              <div><h2><span class="green-square"></span>辅助抓杯原生 RViz 2</h2><p>内嵌完整 MuJoCo 场景、3D 假人、双杯视觉及左侧 Arm Safety 控制面板（可直接鼠标点击操作）</p></div>
-              <span class="tiny-badge">1620 × 900</span>
+              <div><h2><span class="green-square"></span>三维仿真画面（MuJoCo + MoveIt 2）</h2><p>无边框纯三维画布 · 鼠标拖动旋转/缩放，可直接拖拽杯子、托盘与假人</p></div>
+              <div class="assistive-mode-pills">
+                <button type="button" class="button" data-assistive-action="switch_simulation" disabled>切纯仿真</button>
+                <button type="button" class="button" data-assistive-action="connect_hardware_dual" disabled>切双相机真机</button>
+                <button type="button" class="button" data-assistive-action="connect_hardware_overhead" disabled>切顶视真机</button>
+                <span id="assistive-power-group" class="assistive-power-group" hidden>
+                  <button type="button" class="button button-green" data-assistive-action="enable" disabled>电机使能</button>
+                  <button type="button" class="button assistive-danger" data-assistive-action="disable" disabled>电机失能</button>
+                </span>
+              </div>
             </div>
             <div id="assistive-rviz-surface" class="assistive-rviz-surface">
-              <iframe id="assistive-rviz-frame" title="辅助抓杯原生 RViz 界面" hidden allow="fullscreen"></iframe>
+              <iframe id="assistive-rviz-frame" title="辅助抓杯纯三维仿真画面" hidden allow="fullscreen"></iframe>
               <div id="assistive-rviz-placeholder" class="assistive-rviz-placeholder">
                 <span class="loading-ring" hidden></span>
-                <strong id="assistive-rviz-message">点击上方「启动辅助系统」运行项目</strong>
-                <p id="assistive-rviz-detail">将在此嵌入原生 RViz 2 窗口（含抓杯、嘴边递水、双杯倒水、两级扫描与 Ollama 大模型面板）。</p>
+                <strong id="assistive-rviz-message">点击上方「启动辅助系统」加载三维仿真</strong>
+                <p id="assistive-rviz-detail">此处仅呈现纯净无边框三维机械臂与杯子场景（鼠标可直接旋转视角或拖拽杯子、托盘与假人），全部控制选项均在网页下方。</p>
               </div>
             </div>
             <div class="assistive-rviz-toolbar">
-              <span>可在 RViz 中直接操作相机、拖拽杯子/托盘及使用左侧辅助控制面板</span>
+              <span id="assistive-action-feedback" role="status">等待启动辅助抓杯系统。</span>
               <div class="button-group">
                 <button class="button" id="assistive-rviz-reconnect">重新连接</button>
                 <button class="button" id="assistive-rviz-fullscreen">全屏</button>
-                <a class="button" href="assistive-rviz.html" target="_blank" rel="noopener">独立窗口 ↗</a>
+                <a class="button" href="assistive-rviz.html" target="_blank" rel="noopener">独立画面 ↗</a>
               </div>
             </div>
           </section>
-          <div class="assistive-side">
-            <section class="panel assistive-card">
-              <div class="panel-heading"><div><h2>本地大模型自然语言控制</h2><p>通过本地 Ollama 规划原子动作序列并安全执行</p></div><span class="tiny-badge">QWEN3</span></div>
-              <div class="assistive-card-body">
-                <form id="assistive-llm-form" class="assistive-llm-form">
-                  <input id="assistive-llm-input" type="text" maxlength="300" placeholder="例如：把杯子递到嘴边 / 杯A倒给杯B / 交换两杯位置" disabled>
-                  <button id="assistive-llm-send" type="submit" class="button button-dark" disabled>发送</button>
-                  <button id="assistive-llm-cancel" type="button" class="button assistive-danger" hidden disabled>中止</button>
-                </form>
-                <div class="assistive-chips">
-                  <button type="button" class="chip-button" data-assistive-prompt="把杯子递到嘴边" disabled>把杯子递到嘴边</button>
-                  <button type="button" class="chip-button" data-assistive-prompt="把杯A的水倒进杯B" disabled>杯A倒给杯B</button>
-                  <button type="button" class="chip-button" data-assistive-prompt="交换两杯位置" disabled>交换两杯位置</button>
-                  <button type="button" class="chip-button" data-assistive-prompt="把杯子往左移5厘米" disabled>往左移5cm</button>
-                  <button type="button" class="chip-button" data-assistive-prompt="安全回位" disabled>安全回位</button>
+
+          <section class="panel assistive-cameras-panel" aria-label="摄像头实时画面">
+            <div class="panel-heading">
+              <div><h2>摄像头实时画面</h2><p>网页原生 MJPEG 流 · 交互 / 顶视 / 腕部</p></div>
+              <span class="tiny-badge">3 CAMERAS</span>
+            </div>
+            <div class="assistive-camera-list">
+              <article class="assistive-cam-card">
+                <header><strong>用户交互相机（手势 + 面部）</strong><span id="assistive-cam-user-badge" class="cam-badge">未启动</span></header>
+                <div class="assistive-cam-stage">
+                  <img id="assistive-cam-user" alt="用户交互相机实时画面" hidden>
+                  <div id="assistive-cam-user-empty" class="assistive-cam-empty">等待前置交互相机画面（开启手势或面部控制后自动显示）</div>
                 </div>
-                <p id="assistive-llm-feedback" class="assistive-feedback" role="status">启动辅助系统后，可直接输入中文/英文自然语言控制机械臂（基于本地 Ollama）。</p>
-              </div>
-            </section>
-            <section class="panel assistive-card">
-              <div class="panel-heading"><div><h2>快捷任务与模式切换</h2><p>直接调用 /cup_transfer/* ROS 2 服务</p></div><span class="tiny-badge">SERVICES</span></div>
-              <div class="assistive-card-body">
-                <div class="assistive-action-grid">
-                  <button type="button" class="button button-green" data-assistive-action="replay" disabled>抓杯搬运</button>
-                  <button type="button" class="button button-dark" data-assistive-action="serve_to_mouth" disabled>送至嘴边</button>
-                  <button type="button" class="button" data-assistive-action="retract_from_mouth" disabled>嘴边收回</button>
-                  <button type="button" class="button" data-assistive-action="pour_ab" disabled>倒水 A → B</button>
-                  <button type="button" class="button" data-assistive-action="pour_ba" disabled>倒水 B → A</button>
-                  <button type="button" class="button" data-assistive-action="randomize_scene" disabled>随机摆杯</button>
-                  <button type="button" class="button" data-assistive-action="home" disabled>安全回位</button>
-                  <button type="button" class="button" data-assistive-action="switch_simulation" disabled>切回仿真</button>
-                  <button type="button" class="button" data-assistive-action="connect_hardware_dual" disabled>切双相机真机</button>
-                  <button type="button" class="button" data-assistive-action="connect_hardware_overhead" disabled>切顶视真机</button>
-                  <button type="button" class="button assistive-danger" data-assistive-action="safety_stop" disabled>软件急停</button>
-                  <button type="button" class="button" data-assistive-action="safety_release" disabled>解除急停</button>
+              </article>
+              <article class="assistive-cam-card">
+                <header><strong>顶部相机（ArUco 桌视定位）</strong><span id="assistive-cam-overhead-badge" class="cam-badge">未启动</span></header>
+                <div class="assistive-cam-stage">
+                  <img id="assistive-cam-overhead" alt="顶部桌视相机实时画面" hidden>
+                  <div id="assistive-cam-overhead-empty" class="assistive-cam-empty">等待顶部相机画面（连接真机模式后显示）</div>
                 </div>
-                <p id="assistive-action-feedback" class="assistive-feedback" role="status">等待启动辅助抓杯系统。</p>
-              </div>
-            </section>
-            <details class="panel assistive-logs-panel">
-              <summary>查看辅助系统实时日志</summary>
-              <pre id="assistive-logs" class="mono">尚无运行日志。</pre>
-            </details>
-          </div>
+              </article>
+              <article class="assistive-cam-card">
+                <header><strong>腕部相机（IBVS 精对中 + 头部深度）</strong><span id="assistive-cam-wrist-badge" class="cam-badge">未启动</span></header>
+                <div class="assistive-cam-stage">
+                  <img id="assistive-cam-wrist" alt="腕部相机实时画面" hidden>
+                  <div id="assistive-cam-wrist-empty" class="assistive-cam-empty">等待腕部相机画面（双相机真机模式下显示）</div>
+                </div>
+              </article>
+            </div>
+          </section>
         </div>
+
+        <div class="assistive-controls-grid">
+          <section class="panel assistive-card">
+            <div class="panel-heading"><div><h2>本地大模型 · 离线语音 · 手势与面部</h2><p>Ollama 自然语言规划、端侧 Whisper 语音与前置视觉控制</p></div><span class="tiny-badge">AI &amp; MULTIMODAL</span></div>
+            <div class="assistive-card-body">
+              <form id="assistive-llm-form" class="assistive-llm-form">
+                <input id="assistive-llm-input" type="text" maxlength="300" placeholder="输入自然语言指令，如：把杯子递到嘴边 / 杯A倒给杯B / 交换两杯位置" disabled>
+                <button id="assistive-llm-send" type="submit" class="button button-dark" disabled>发送</button>
+                <button id="assistive-llm-voice" type="button" class="button" data-assistive-action="voice_listen_llm" title="说话识别后自动交给大模型执行" disabled>🎤 语音</button>
+                <button id="assistive-llm-cancel" type="button" class="button assistive-danger" data-assistive-action="llm_cancel" hidden disabled>中止</button>
+              </form>
+              <div class="assistive-chips">
+                <button type="button" class="chip-button" data-assistive-prompt="把杯子递到嘴边" disabled>把杯子递到嘴边</button>
+                <button type="button" class="chip-button" data-assistive-prompt="把杯A的水倒进杯B" disabled>杯A倒给杯B</button>
+                <button type="button" class="chip-button" data-assistive-prompt="交换两杯位置" disabled>交换两杯位置</button>
+                <button type="button" class="chip-button" data-assistive-prompt="把杯子往左移5厘米" disabled>往左移5cm</button>
+                <button type="button" class="chip-button" data-assistive-prompt="安全回位" disabled>安全回位</button>
+              </div>
+              <pre id="assistive-llm-feedback" class="assistive-feedback assistive-pre-feedback" role="status">启动辅助系统后，可直接输入中/英文自然语言控制机械臂（本地 Ollama 规划原子动作）。</pre>
+
+              <div class="assistive-subdivider"></div>
+              <div class="assistive-subhead"><strong>离线 Whisper 语音控制</strong></div>
+              <div class="assistive-btn-row">
+                <button type="button" class="button button-dark" data-assistive-action="voice_listen" disabled>按一下说话</button>
+                <button type="button" id="assistive-voice-cont" class="button" data-assistive-action="voice_toggle_continuous" disabled>持续免手监听</button>
+              </div>
+              <p id="assistive-voice-feedback" class="assistive-feedback">端侧离线 Whisper 语音（口令：drink / retract / tray / target / left·right·forward·back / home / stop）。</p>
+
+              <div class="assistive-subdivider"></div>
+              <div class="assistive-subhead"><strong>前置相机手势与面部控制</strong></div>
+              <div class="assistive-btn-row">
+                <button type="button" id="assistive-vision-gesture" class="button" data-assistive-action="vision_toggle_gesture" disabled>开启手势控制</button>
+                <button type="button" id="assistive-vision-face" class="button" data-assistive-action="vision_toggle_face" disabled>开启面部控制</button>
+              </div>
+              <p id="assistive-vision-feedback" class="assistive-feedback">手势：✋急停 ✊解锁 👍送嘴 👌缩回 ✌️托盘 ☝👇👈👉四向 · 面部：张嘴送水 / 摇头缩回 / 点头夹杯。</p>
+            </div>
+          </section>
+
+          <section class="panel assistive-card">
+            <div class="panel-heading"><div><h2>送杯到嘴边 &amp; 双杯自动倒水</h2><p>腕部 3D 嘴部定位、近脸限速保护与双杯防粘连倾倒</p></div><span class="tiny-badge">SERVE &amp; POUR</span></div>
+            <div class="assistive-card-body">
+              <div class="assistive-subhead">
+                <strong>送杯到嘴边</strong>
+                <label class="assistive-inline-check"><input id="assistive-auto-locate-head" type="checkbox" checked disabled>送杯前自动腕部识别</label>
+              </div>
+              <p id="assistive-head-status" class="assistive-hint-line">头部定位：使用下方坐标或直接在三维画面拖拽假人（双相机真机支持腕部 3D 识别）</p>
+              <div class="assistive-field-grid cols-4">
+                <label><span>嘴部 X (cm)</span><input id="assistive-mouth-x" type="number" min="25" max="110" step="1" value="52.0" disabled></label>
+                <label><span>嘴部 Y (cm)</span><input id="assistive-mouth-y" type="number" min="-50" max="50" step="1" value="0.0" disabled></label>
+                <label><span>高度 Z (cm)</span><input id="assistive-mouth-z" type="number" min="15" max="78" step="1" value="30.0" disabled></label>
+                <label><span>安全距 (cm)</span><input id="assistive-mouth-dist" type="number" min="6" max="18" step="0.5" value="10.0" disabled></label>
+              </div>
+              <div class="assistive-btn-row">
+                <button type="button" class="button button-dark" data-assistive-action="serve_to_mouth" disabled>送杯到嘴边</button>
+                <button type="button" id="assistive-retract-btn" class="button" data-assistive-action="retract_from_mouth" disabled>安全缩回</button>
+                <button type="button" class="button" data-assistive-action="locate_head" disabled>腕部识别头部</button>
+              </div>
+
+              <div class="assistive-subdivider"></div>
+              <div class="assistive-subhead"><strong>自动倒水（双杯 A / B）</strong></div>
+              <p id="assistive-pour-status" class="assistive-hint-line">仿真模式：A = 仿真杯子位置 · B = 仿真托盘位置（可直接点击下方按钮预演倒水）</p>
+              <div class="assistive-field-grid cols-2">
+                <label><span>最大倾角 (°)</span><input id="assistive-pour-tilt" type="number" min="45" max="105" step="5" value="95" disabled></label>
+                <label><span>高位径向补偿 (mm)</span><input id="assistive-pour-radial" type="number" min="-60" max="60" step="2" value="-18.0" disabled></label>
+              </div>
+              <div class="assistive-btn-row">
+                <button type="button" class="button button-green" data-assistive-action="pour_ab" disabled>A → B 倒水</button>
+                <button type="button" class="button button-dark" data-assistive-action="pour_ba" disabled>B → A 倒水</button>
+              </div>
+            </div>
+          </section>
+
+          <section class="panel assistive-card">
+            <div class="panel-heading"><div><h2>夹杯到托盘 &amp; 水杯任意移动</h2><p>一键夹取搬运、四向步进平移与指定桌面目标点放置</p></div><span class="tiny-badge">TRANSFER &amp; MOVE</span></div>
+            <div class="assistive-card-body">
+              <div class="assistive-btn-row">
+                <button type="button" class="button button-green" data-assistive-action="replay" disabled>一键夹杯到托盘</button>
+                <button type="button" class="button" data-assistive-action="home" disabled>机械臂归位</button>
+              </div>
+
+              <div class="assistive-subdivider"></div>
+              <div class="assistive-subhead"><strong>水杯四向与目标点移动（面向机械臂视角）</strong></div>
+              <div class="assistive-field-grid cols-3">
+                <label><span>单步距离 (cm)</span><input id="assistive-move-step" type="number" min="3" max="20" step="1" value="8.0" disabled></label>
+                <label><span>绿点 X (cm)</span><input id="assistive-target-x" type="number" min="-4.5" max="46.5" step="1" value="26.0" disabled></label>
+                <label><span>绿点 Y (cm)</span><input id="assistive-target-y" type="number" min="-25.5" max="25.5" step="1" value="0.0" disabled></label>
+              </div>
+              <div class="assistive-action-grid">
+                <button type="button" class="button" data-assistive-action="move_forward" disabled>↑ 向前（推远）</button>
+                <button type="button" class="button" data-assistive-action="move_backward" disabled>↓ 向后（拉近）</button>
+                <button type="button" class="button" data-assistive-action="move_left" disabled>← 向左移</button>
+                <button type="button" class="button" data-assistive-action="move_right" disabled>→ 向右移</button>
+              </div>
+              <button type="button" class="button button-dark assistive-full-btn" data-assistive-action="move_to_target" disabled>将杯子移至绿点目标</button>
+
+              <div id="assistive-scene-section">
+                <div class="assistive-subdivider"></div>
+                <div class="assistive-subhead"><strong>仿真杯子与托盘坐标（也可直接在三维画面拖拽）</strong></div>
+                <div class="assistive-field-grid cols-4">
+                  <label><span>杯子 X (cm)</span><input id="assistive-cup-x" type="number" min="-4.5" max="46.5" step="1" value="32.0" disabled></label>
+                  <label><span>杯子 Y (cm)</span><input id="assistive-cup-y" type="number" min="-25.5" max="25.5" step="1" value="-13.5" disabled></label>
+                  <label><span>托盘 X (cm)</span><input id="assistive-tray-x" type="number" min="-1.0" max="43.0" step="1" value="35.0" disabled></label>
+                  <label><span>托盘 Y (cm)</span><input id="assistive-tray-y" type="number" min="-22.8" max="22.8" step="1" value="13.5" disabled></label>
+                </div>
+                <div class="assistive-btn-row">
+                  <button type="button" id="assistive-reset-scene" class="button" disabled>恢复默认位置</button>
+                  <button type="button" class="button" data-assistive-action="randomize_scene" disabled>随机摆放场景</button>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section class="panel assistive-card">
+            <div class="panel-heading"><div><h2>抓取参数微调 &amp; 无障碍单开关扫描</h2><p>俯仰角策略、偏移微调、速度倍率与空格键两级扫描</p></div><span class="tiny-badge">TUNING &amp; SCAN</span></div>
+            <div class="assistive-card-body">
+              <p id="assistive-recommended" class="assistive-hint-line">系统推荐：等待识别杯子和托盘</p>
+              <div class="assistive-field-grid cols-3">
+                <label>
+                  <span>角度模式</span>
+                  <select id="assistive-pitch-mode" disabled>
+                    <option value="auto" selected>自动推荐</option>
+                    <option value="manual">手动指定</option>
+                  </select>
+                </label>
+                <label><span>俯仰角 (°)</span><input id="assistive-pitch-deg" type="number" min="20" max="75" step="5" value="25" disabled></label>
+                <label><span>运动速度 (%)</span><input id="assistive-motion-speed" type="number" min="50" max="250" step="10" value="100" disabled></label>
+                <label><span>前后偏移 (mm)</span><input id="assistive-grasp-radial" type="number" min="-35" max="50" step="2" value="0.0" disabled></label>
+                <label><span>抓杯 Z 偏移 (mm)</span><input id="assistive-grasp-z" type="number" min="-50" max="120" step="1" value="0.0" disabled></label>
+                <label><span>放杯 Z 偏移 (mm)</span><input id="assistive-place-z" type="number" min="-50" max="120" step="1" value="0.0" disabled></label>
+                <label><span>夹爪闭合度 (mm)</span><input id="assistive-grasp-close" type="number" min="0" max="25" step="1" value="9.0" disabled></label>
+              </div>
+              <p id="assistive-strategy-hint" class="assistive-secondary-hint">策略：≤35° 水平侧推，&gt;35° 斜上垂直下插</p>
+
+              <div class="assistive-subdivider"></div>
+              <div class="assistive-subhead">
+                <strong>单开关两级扫描（按空格键触发）</strong>
+                <div class="assistive-scan-speed">
+                  <button type="button" id="assistive-scan-slower" class="button">慢</button>
+                  <span id="assistive-scan-interval" class="mono">1.2 s</span>
+                  <button type="button" id="assistive-scan-faster" class="button">快</button>
+                </div>
+              </div>
+              <button type="button" id="assistive-scan-toggle" class="button assistive-full-btn">开启单开关扫描</button>
+              <div id="assistive-scan-banner" class="assistive-scan-banner" data-tone="idle">两级扫描：开启后按「空格键」先选大模块，再触发模块内功能（运动中按空格立即急停）。</div>
+              <div id="assistive-scan-grid" class="assistive-scan-grid" hidden></div>
+            </div>
+          </section>
+        </div>
+
+        <details class="panel assistive-logs-panel">
+          <summary>查看辅助系统后台实时日志</summary>
+          <pre id="assistive-logs" class="mono">尚无运行日志。</pre>
+        </details>
       </section>
       <section id="page-hardware" class="page">
         <section class="panel hardware-connect-panel"><div class="panel-heading"><div><h2 id="hardware-summary">真机未连接</h2><p id="hardware-message">正在读取本机设备状态…</p></div><span class="tiny-badge">B601 · DM</span></div>

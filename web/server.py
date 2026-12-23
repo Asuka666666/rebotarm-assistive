@@ -1119,6 +1119,8 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json(self.server.features.state())
         if path in {'/api/assistive', '/api/assistive/rviz-session'}:
             return self._json(self.server.assistive.state(credentials=path.endswith('/rviz-session')))
+        if path in {'/api/assistive/camera/user', '/api/assistive/camera/overhead', '/api/assistive/camera/wrist'}:
+            return self._stream_assistive_camera(path.rsplit('/', 1)[-1])
         if path == '/api/features/camera':
             return self._stream_camera()
         if path in {'/api/rviz/status', '/api/rviz/session'}:
@@ -1172,7 +1174,7 @@ class Handler(SimpleHTTPRequestHandler):
         path = urlsplit(self.path).path
         if path in {'/api/features/frame', '/api/features/audio'}:
             return self._feature_binary(path)
-        if path not in {'/api/command', '/api/actions/preview', '/api/features/start', '/api/features/stop', '/api/features/text', '/api/hardware/connect', '/api/hardware/disconnect', '/api/hardware/simulation', '/api/runtime/start', '/api/runtime/stop', '/api/rviz/start', '/api/rviz/stop', '/api/assistive/start', '/api/assistive/stop', '/api/assistive/action', '/api/assistive/prompt'}:
+        if path not in {'/api/command', '/api/actions/preview', '/api/features/start', '/api/features/stop', '/api/features/text', '/api/hardware/connect', '/api/hardware/disconnect', '/api/hardware/simulation', '/api/runtime/start', '/api/runtime/stop', '/api/rviz/start', '/api/rviz/stop', '/api/assistive/start', '/api/assistive/stop', '/api/assistive/action', '/api/assistive/params', '/api/assistive/prompt'}:
             return self._json({'success': False, 'message': 'Unknown API endpoint'}, 404)
         if self.headers.get('Content-Type', '').split(';')[0] != 'application/json':
             return self._json({'success': False, 'message': 'Content-Type must be application/json'}, 415)
@@ -1268,6 +1270,11 @@ class Handler(SimpleHTTPRequestHandler):
                     raise BridgeError('动作接口仅接受 action 名称。')
                 result = self.server.assistive.trigger_action(payload['action'])
                 return self._json(result, 200 if result.get('success') else 409)
+            if path.endswith('/params'):
+                if set(payload) != {'params'} or not isinstance(payload.get('params'), dict):
+                    raise BridgeError('参数接口仅接受 params 对象。')
+                result = self.server.assistive.update_parameters(payload['params'])
+                return self._json(result, 200 if result.get('success') else 409)
             if path.endswith('/prompt'):
                 if set(payload) != {'text'} or not isinstance(payload.get('text'), str):
                     raise BridgeError('大模型指令仅接受 text 文本。')
@@ -1299,6 +1306,33 @@ class Handler(SimpleHTTPRequestHandler):
         except Exception as exc:
             self.log_error('Feature input failed: %s',exc)
             return self._json({'success':False,'message':'本地识别失败，请重新开启该功能。'},502)
+
+    def _stream_assistive_camera(self, name):
+        seq, jpeg, active = self.server.assistive.camera_frame(name)
+        if not active:
+            return self._json({'success': False, 'message': f'{name} 相机画面尚未就绪。'}, 409)
+        self.send_response(200)
+        self.send_header('Content-Type', 'multipart/x-mixed-replace; boundary=frame')
+        self.send_header('Connection', 'close')
+        self.end_headers()
+        self.close_connection = True
+        self.connection.settimeout(3)
+        last = -1
+        try:
+            while not self.server.stream_stop.is_set():
+                seq, jpeg, active = self.server.assistive.camera_frame(name)
+                if not active:
+                    break
+                if jpeg and seq != last:
+                    self.wfile.write(
+                        b'--frame\r\nContent-Type: image/jpeg\r\nContent-Length: '
+                        + str(len(jpeg)).encode() + b'\r\n\r\n' + jpeg + b'\r\n'
+                    )
+                    self.wfile.flush()
+                    last = seq
+                self.server.stream_stop.wait(1 / 20)
+        except OSError:
+            pass
 
     def _stream_camera(self):
         if not self.server.features.state()['vision']:

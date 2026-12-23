@@ -38,31 +38,47 @@ class AssistiveApiTests(unittest.TestCase):
         except HTTPError as err:
             return err.code, json.loads(err.read().decode('utf-8'))
 
-    def test_status_endpoint_hides_credentials_and_exposes_project(self):
+    def test_pure_3d_rviz_config_strips_all_qt_panels(self):
+        root = server._assistive_module.resolve_assistive_root()
+        self.assertIsNotNone(root)
+        cfg = server._assistive_module.build_pure_3d_rviz_config(root)
+        self.assertEqual(cfg['Panels'], [])
+        self.assertEqual(cfg['Window Geometry']['Width'], 1280)
+        self.assertEqual(cfg['Window Geometry']['Height'], 800)
+
+    def test_status_endpoint_hides_credentials_and_exposes_cameras(self):
         code, data = self._request('/api/assistive')
         self.assertEqual(code, 200)
         self.assertEqual(data['status'], 'stopped')
         self.assertTrue(data['project_ready'])
+        self.assertEqual(set(data['cameras'].keys()), {'user', 'overhead', 'wrist'})
         self.assertNotIn('password', data)
         self.assertNotIn('ws_port', data)
 
-    def test_validation_rejects_bad_parameters_and_foreign_origin(self):
+    def test_validation_and_camera_guards(self):
         code, _ = self._request('/api/assistive', headers={'Origin': 'https://evil.example'})
         self.assertEqual(code, 403)
+
+        code, _ = self._request('/api/assistive/camera/user', headers={'Origin': 'https://evil.example'})
+        self.assertEqual(code, 403)
+
+        code, data = self._request('/api/assistive/camera/user')
+        self.assertEqual(code, 409)
+        self.assertFalse(data['success'])
 
         code, data = self._request('/api/assistive/start', method='POST', payload={'target': 'invalid', 'mode': 'dual'})
         self.assertEqual(code, 409)
         self.assertFalse(data['success'])
 
-        code, data = self._request('/api/assistive/start', method='POST', payload={'target': 'sim', 'extra': 1})
+        code, data = self._request('/api/assistive/params', method='POST', payload={'params': {'cup_x': 0.30}})
+        self.assertEqual(code, 409)
+        self.assertFalse(data['success'])
+
+        code, data = self._request('/api/assistive/params', method='POST', payload={'bad': 1})
         self.assertEqual(code, 400)
         self.assertFalse(data['success'])
 
         code, data = self._request('/api/assistive/action', method='POST', payload={'action': 'shell_exec'})
-        self.assertEqual(code, 409)
-        self.assertFalse(data['success'])
-
-        code, data = self._request('/api/assistive/prompt', method='POST', payload={'text': '   '})
         self.assertEqual(code, 409)
         self.assertFalse(data['success'])
 

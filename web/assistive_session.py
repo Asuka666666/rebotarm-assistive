@@ -1,6 +1,7 @@
-"""Manage the rebotarm-assistive cup transfer / pouring / Ollama LLM project inside the web workbench."""
+"""Manage the chromeless 3D simulation + native web camera & control session for rebotarm-assistive."""
 from __future__ import annotations
 
+import base64
 from collections import deque
 import ctypes
 import json
@@ -14,27 +15,43 @@ import subprocess
 import tempfile
 import threading
 import time
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = ROOT / 'web/.rviz-runtime'
 BRIDGE_SCRIPT = Path(__file__).resolve().with_name('assistive_ros_bridge.py')
 ASSISTIVE_DOMAIN_ID = 205
-DISPLAY_WIDTH = 1620
-DISPLAY_HEIGHT = 900
+DISPLAY_WIDTH = 1280
+DISPLAY_HEIGHT = 800
+CAMERA_NAMES = ('user', 'overhead', 'wrist')
+CAMERA_ACTIVE_TTL_SEC = 4.0
 
 ALLOWED_ACTIONS = frozenset({
     'replay',
     'home',
+    'safety_stop',
+    'safety_release',
+    'enable',
+    'disable',
+    'move_forward',
+    'move_backward',
+    'move_left',
+    'move_right',
+    'move_to_target',
+    'locate_head',
     'serve_to_mouth',
     'retract_from_mouth',
     'pour_ab',
     'pour_ba',
     'randomize_scene',
-    'safety_stop',
-    'safety_release',
     'switch_simulation',
     'connect_hardware_dual',
     'connect_hardware_overhead',
+    'voice_listen',
+    'voice_listen_llm',
+    'voice_toggle_continuous',
+    'vision_toggle_gesture',
+    'vision_toggle_face',
     'llm_cancel',
     'llm_confirm',
 })
@@ -66,6 +83,23 @@ def binary(name: str) -> str | None:
     return str(bundled) if bundled.is_file() else shutil.which(name)
 
 
+def build_pure_3d_rviz_config(project_root: Path) -> dict:
+    source = project_root / 'src/rebotarm_assistive_sim/rviz/cup_transfer.rviz'
+    config = yaml.safe_load(source.read_text(encoding='utf-8'))
+    # Strip all Qt panels; only render the 3D scene viewport.
+    config['Panels'] = []
+    config['Window Geometry'] = {
+        'Width': DISPLAY_WIDTH,
+        'Height': DISPLAY_HEIGHT,
+        'X': 0,
+        'Y': 0,
+    }
+    manager = config.get('Visualization Manager', {})
+    if 'Global Options' in manager:
+        manager['Global Options']['Frame Rate'] = 30
+    return config
+
+
 class AssistiveSession:
     def __init__(self, bridge, origins, project_root: Path | None = None):
         self.bridge = bridge
@@ -76,6 +110,7 @@ class AssistiveSession:
         self.worker: threading.Thread | None = None
         self.processes: list[subprocess.Popen] = []
         self.launcher_proc: subprocess.Popen | None = None
+        self.rviz_proc: subprocess.Popen | None = None
         self.ros_bridge_proc: subprocess.Popen | None = None
         self.pending_replies: dict[str, tuple[threading.Event, dict]] = {}
         self.status = 'stopped'
@@ -88,8 +123,12 @@ class AssistiveSession:
         self.rviz_ready = False
         self.bridge_ready = False
         self.cup_status = None
+        self.arm_status = None
         self.mode_state = None
         self.llm_state = None
+        self.voice_state = None
+        self.vision_state = None
+        self.cameras = {name: {'seq': 0, 'jpeg': b'', 'time': 0.0} for name in CAMERA_NAMES}
         self.logs: deque[str] = deque(maxlen=80)
 
     def _display_available(self) -> bool:
@@ -103,9 +142,37 @@ class AssistiveSession:
         except Exception:
             return False
 
+    def _reset_telemetry_locked(self):
+        self.cup_status = None
+        self.arm_status = None
+        self.mode_state = None
+        self.llm_state = None
+        self.voice_state = None
+        self.vision_state = None
+        self.cameras = {name: {'seq': 0, 'jpeg': b'', 'time': 0.0} for name in CAMERA_NAMES}
+
+    def camera_frame(self, name: str) -> tuple[int, bytes, bool]:
+        if name not in CAMERA_NAMES:
+            return 0, b'', False
+        with self.lock:
+            cam = self.cameras[name]
+            age = (time.monotonic() - cam['time']) if cam['time'] else 999.0
+            active = self.status == 'running' and bool(cam['jpeg']) and age <= CAMERA_ACTIVE_TTL_SEC
+            return cam['seq'], cam['jpeg'], active
+
     def state(self, credentials: bool = False) -> dict:
         with self.lock:
+            now = time.monotonic()
             project_ready = bool(self.project_root and (self.project_root / 'install/setup.bash').is_file())
+            cam_summary = {}
+            for name in CAMERA_NAMES:
+                cam = self.cameras[name]
+                age = (now - cam['time']) if cam['time'] else None
+                cam_summary[name] = {
+                    'seq': cam['seq'],
+                    'active': bool(self.status == 'running' and cam['jpeg'] and age is not None and age <= CAMERA_ACTIVE_TTL_SEC),
+                    'age_sec': round(age, 2) if age is not None else None,
+                }
             result = {
                 'available': project_ready and self._display_available(),
                 'project_ready': project_ready,
@@ -122,8 +189,12 @@ class AssistiveSession:
                 'width': DISPLAY_WIDTH,
                 'height': DISPLAY_HEIGHT,
                 'cup_status': self.cup_status,
+                'arm_status': self.arm_status,
                 'mode_state': self.mode_state,
                 'llm_state': self.llm_state,
+                'voice_state': self.voice_state,
+                'vision_state': self.vision_state,
+                'cameras': cam_summary,
                 'logs': list(self.logs),
             }
             if credentials and self.status == 'running' and self.rviz_ready:
@@ -151,9 +222,7 @@ class AssistiveSession:
             self.vision_mode = vision_mode
             self.rviz_ready = False
             self.bridge_ready = False
-            self.cup_status = None
-            self.mode_state = None
-            self.llm_state = None
+            self._reset_telemetry_locked()
             self.logs.clear()
             self.generation += 1
             self.worker = threading.Thread(
@@ -235,12 +304,21 @@ class AssistiveSession:
                     topic = msg.get('topic')
                     data = msg.get('data')
                     with self.lock:
-                        if topic == 'cup_status':
-                            self.cup_status = data
-                        elif topic == 'mode_state':
-                            self.mode_state = data
-                        elif topic == 'llm_state':
-                            self.llm_state = data
+                        if topic in ('cup_status', 'arm_status', 'mode_state', 'llm_state', 'voice_state', 'vision_state'):
+                            setattr(self, topic, data)
+                elif msg_type == 'camera':
+                    cam_name = msg.get('camera')
+                    b64 = msg.get('jpeg_b64')
+                    if cam_name in CAMERA_NAMES and isinstance(b64, str) and b64:
+                        try:
+                            jpeg = base64.b64decode(b64)
+                        except Exception:
+                            continue
+                        with self.lock:
+                            slot = self.cameras[cam_name]
+                            slot['seq'] += 1
+                            slot['jpeg'] = jpeg
+                            slot['time'] = time.monotonic()
                 elif msg_type == 'reply':
                     req_id = str(msg.get('id', ''))
                     with self.lock:
@@ -253,7 +331,7 @@ class AssistiveSession:
         except Exception:
             pass
 
-    def _send_bridge_request(self, payload: dict, timeout: float = 10.0) -> dict:
+    def _send_bridge_request(self, payload: dict, timeout: float = 12.0) -> dict:
         with self.lock:
             if self.status != 'running' or not self.ros_bridge_proc or self.ros_bridge_proc.poll() is not None:
                 raise ValueError('辅助抓杯系统尚未运行，请先启动。')
@@ -276,7 +354,7 @@ class AssistiveSession:
         with self.lock:
             self.pending_replies.pop(req_id, None)
         if not completed:
-            raise RuntimeError('等待辅助系统响应超时，请查看 RViz 面板状态。')
+            raise RuntimeError('等待辅助系统响应超时。')
         return {'success': bool(box.get('success')), 'message': str(box.get('message', ''))}
 
     def trigger_action(self, action: str) -> dict:
@@ -284,7 +362,13 @@ class AssistiveSession:
             raise ValueError(f'不支持的操作：{action}')
         if action in HARDWARE_ACTIONS and self._studio_hardware_active():
             raise ValueError('工作台「真机连接」正在占用机械臂，请先断开后再切换辅助系统真机模式。')
-        return self._send_bridge_request({'op': 'action', 'action': action}, timeout=10.0)
+        timeout = 30.0 if action in HARDWARE_ACTIONS or action == 'switch_simulation' else 15.0
+        return self._send_bridge_request({'op': 'action', 'action': action}, timeout=timeout)
+
+    def update_parameters(self, params: dict) -> dict:
+        if not isinstance(params, dict) or not params or len(params) > 25:
+            raise ValueError('参数列表无效。')
+        return self._send_bridge_request({'op': 'params', 'params': params}, timeout=8.0)
 
     def send_prompt(self, text: str) -> dict:
         cleaned = text.strip()
@@ -300,7 +384,6 @@ class AssistiveSession:
             pgid = os.getpgid(proc.pid)
         except Exception:
             pgid = None
-        # First send SIGTERM directly to the launcher so its cleanup handler terminates ROS children cleanly.
         try:
             proc.terminate()
         except Exception:
@@ -385,7 +468,7 @@ class AssistiveSession:
                     str(RUNTIME / 'usr/lib/python3/dist-packages') + os.pathsep + vnc_env.get('PYTHONPATH', '')
                 )
 
-                self._append_log(f'[工作台] 正在启动虚拟显示 {display} ({DISPLAY_WIDTH}x{DISPLAY_HEIGHT})…')
+                self._append_log(f'[工作台] 正在启动无边框三维显示通道 {display} ({DISPLAY_WIDTH}x{DISPLAY_HEIGHT})…')
                 xvfb = self._spawn(
                     [
                         binary('Xvfb'), display,
@@ -432,13 +515,33 @@ class AssistiveSession:
                 )
                 self._wait(lambda: self._listening(self.ws_port), 8, '浏览器显示通道启动', watched=(xvfb, x11vnc, ws))
 
-                self._append_log(f'[工作台] 正在启动辅助抓杯项目 ({target} / {vision_mode}，ROS 域 {ASSISTIVE_DOMAIN_ID})…')
+                pure_rviz_file = directory / 'pure_3d.rviz'
+                pure_rviz_file.write_text(
+                    yaml.safe_dump(build_pure_3d_rviz_config(self.project_root), sort_keys=False),
+                    encoding='utf-8',
+                )
+                rviz_cmd = (
+                    'export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"; '
+                    'source /opt/ros/jazzy/setup.bash; '
+                    'source "$1/install/setup.bash"; '
+                    'exec rviz2 --fullscreen -s "" -d "$2"'
+                )
+                rviz_proc = self._spawn(
+                    ['/usr/bin/bash', '-ec', rviz_cmd, '_', str(self.project_root), str(pure_rviz_file)],
+                    project_env,
+                    stdout=logfile,
+                    cwd=str(self.project_root),
+                )
+                self.rviz_proc = rviz_proc
+
+                self._append_log(f'[工作台] 正在启动辅助抓杯后台节点 ({target} / {vision_mode}，ROS 域 {ASSISTIVE_DOMAIN_ID})…')
                 launcher = self._spawn(
                     [
                         '/usr/bin/bash',
                         str(self.project_root / 'scripts/start_cup_transfer.sh'),
                         '--mode', vision_mode,
                         f'--{target}',
+                        'use_rviz:=false',
                     ],
                     project_env,
                     stdout=subprocess.PIPE,
@@ -483,20 +586,22 @@ class AssistiveSession:
                         capture_output=True,
                         text=True,
                     ).stdout,
-                    40,
-                    '辅助抓杯 RViz 窗口启动',
-                    watched=(xvfb, x11vnc, ws, launcher),
+                    35,
+                    '纯三维仿真画面启动',
+                    watched=(xvfb, x11vnc, ws, rviz_proc, launcher),
                 )
                 with self.lock:
                     self.rviz_ready = True
                     self.status = 'running'
-                self._append_log('[工作台] 辅助抓杯 RViz 窗口与网页控制已就绪。')
+                self._append_log('[工作台] 纯三维仿真画面、相机流与网页控制台已就绪。')
 
                 while not self.stop_event.wait(0.5):
                     if launcher.poll() is not None:
-                        raise RuntimeError('辅助抓杯系统进程已退出，请点击重新启动或查看日志。')
+                        raise RuntimeError('辅助抓杯后台进程已退出，请点击重新启动或查看日志。')
+                    if rviz_proc.poll() is not None:
+                        raise RuntimeError('三维仿真渲染进程已退出，请重新启动。')
                     if any(p.poll() is not None for p in (xvfb, x11vnc, ws)):
-                        raise RuntimeError('网页 RViz 显示通道已退出，请重新启动。')
+                        raise RuntimeError('网页三维显示通道已退出，请重新启动。')
             except InterruptedError:
                 pass
             except Exception as exc:
@@ -512,14 +617,17 @@ class AssistiveSession:
                     self.pending_replies.clear()
                 if self.launcher_proc is not None:
                     self._terminate_process_group(self.launcher_proc, grace_sec=6.0)
+                if self.rviz_proc is not None:
+                    self._terminate_process_group(self.rviz_proc, grace_sec=2.5)
                 if self.ros_bridge_proc is not None:
                     self._terminate_process_group(self.ros_bridge_proc, grace_sec=2.0)
                 for proc in reversed(self.processes):
-                    if proc is self.launcher_proc or proc is self.ros_bridge_proc:
+                    if proc in (self.launcher_proc, self.rviz_proc, self.ros_bridge_proc):
                         continue
                     self._terminate_process_group(proc, grace_sec=2.0)
                 self.processes.clear()
                 self.launcher_proc = None
+                self.rviz_proc = None
                 self.ros_bridge_proc = None
                 with self.lock:
                     self.status, self.error = ('error', failure) if failure else ('stopped', '')
@@ -527,6 +635,7 @@ class AssistiveSession:
                     self.ws_port = None
                     self.rviz_ready = False
                     self.bridge_ready = False
+                    self._reset_telemetry_locked()
 
     def stop(self) -> dict:
         with self.lock:
