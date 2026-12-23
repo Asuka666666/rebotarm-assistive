@@ -18,5 +18,6 @@ setup(
         "download_model = rebotarm_voice.audio:download_model",
         "voice_control_node = rebotarm_voice.voice_control_node:main",
         "assistive_voice_node = rebotarm_voice.assistive_voice_node:main",
+        "assistive_llm_node = rebotarm_voice.llm_command_node:main",
     ]},
 )

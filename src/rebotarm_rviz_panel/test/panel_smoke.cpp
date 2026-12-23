@@ -46,6 +46,28 @@ int main(int argc, char **argv) {
       "/cup_transfer/status", rclcpp::QoS(1).transient_local());
     auto cup_mode_state = node->create_publisher<std_msgs::msg::String>(
       "/cup_transfer/mode_state", rclcpp::QoS(1).transient_local());
+    auto cup_llm_state = node->create_publisher<std_msgs::msg::String>(
+      "/cup_transfer/llm/state", rclcpp::QoS(1).transient_local());
+    auto cup_voice_state = node->create_publisher<std_msgs::msg::String>(
+      "/cup_transfer/voice/state", rclcpp::QoS(1).transient_local());
+    std::string received_llm_prompt;
+    bool llm_cancel_received = false;
+    bool llm_voice_received = false;
+    auto cup_llm_prompt_sub = node->create_subscription<std_msgs::msg::String>(
+      "/cup_transfer/llm/prompt", 10,
+      [&](std_msgs::msg::String::ConstSharedPtr msg) { received_llm_prompt = msg->data; });
+    auto cup_llm_voice = node->create_service<std_srvs::srv::Trigger>("/cup_transfer/voice/listen_llm",
+      [&](std_srvs::srv::Trigger::Request::SharedPtr, std_srvs::srv::Trigger::Response::SharedPtr response) {
+        llm_voice_received = true;
+        response->success = true;
+        response->message = "listening";
+      });
+    auto cup_llm_cancel = node->create_service<std_srvs::srv::Trigger>("/cup_transfer/llm/cancel",
+      [&](std_srvs::srv::Trigger::Request::SharedPtr, std_srvs::srv::Trigger::Response::SharedPtr response) {
+        llm_cancel_received = true;
+        response->success = true;
+        response->message = "canceled";
+      });
     bool home_received = false;
     bool pour_ab_received = false, pour_ba_received = false;
     bool scan_serve_received = false, scan_stop_received = false, scan_release_received = false;
@@ -113,6 +135,7 @@ int main(int argc, char **argv) {
     QPushButton *return_button = nullptr, *enable_button = nullptr, *disable_button = nullptr;
     QPushButton *vision_gesture_button = nullptr, *vision_face_button = nullptr, *scan_button = nullptr;
     QPushButton *scan_faster_button = nullptr, *pour_ab_button = nullptr, *pour_ba_button = nullptr;
+    QPushButton *llm_send_button = nullptr, *llm_voice_button = nullptr, *llm_cancel_button = nullptr;
     for (auto *button : panel->findChildren<QPushButton *>()) {
       if (button->text() == QString::fromUtf8("归位")) return_button = button;
       if (button->text() == QString::fromUtf8("电机使能")) enable_button = button;
@@ -123,12 +146,20 @@ int main(int argc, char **argv) {
       if (button->text() == QString::fromUtf8("快")) scan_faster_button = button;
       if (button->text() == QString::fromUtf8("A → B 倒水")) pour_ab_button = button;
       if (button->text() == QString::fromUtf8("B → A 倒水")) pour_ba_button = button;
+      if (button->text() == QString::fromUtf8("发送")) llm_send_button = button;
+      if (button->text() == QString::fromUtf8("🎤 语音")) llm_voice_button = button;
+      if (button->text() == QString::fromUtf8("中止执行")) llm_cancel_button = button;
+    }
+    QLineEdit *llm_input = nullptr;
+    for (auto *edit : panel->findChildren<QLineEdit *>()) {
+      if (edit->placeholderText().contains(QString::fromUtf8("自然语言"))) llm_input = edit;
     }
     if (!return_button || !return_button->isVisible() || return_button->isEnabled() ||
       !enable_button || enable_button->isVisible() || !disable_button || disable_button->isVisible() ||
       !vision_gesture_button || !vision_face_button || !scan_button || !scan_button->isVisible() ||
       !scan_faster_button || !pour_ab_button || !pour_ab_button->isVisible() ||
-      !pour_ba_button || !pour_ba_button->isVisible()) return 2;
+      !pour_ba_button || !pour_ba_button->isVisible() ||
+      !llm_input || !llm_send_button || !llm_voice_button || !llm_cancel_button) return 2;
     QComboBox *pitch_mode = nullptr;
     for (auto *combo : panel->findChildren<QComboBox *>()) {
       if (combo->count() >= 2 && combo->itemData(0).toString() == "auto") {
@@ -288,9 +319,33 @@ int main(int argc, char **argv) {
         phase = 9;
       } else if (phase == 9 && return_button->isEnabled() && std::abs(grasp_z_spin->value() - 12.0) < 0.2) {
         mode_resync_ok = true;
+        std_msgs::msg::String llm_ready_msg;
+        llm_ready_msg.data = R"({"ready":true,"busy":false,"model":"qwen3:8b","status_message":"Ollama (qwen3:8b) 已预热进显存","pending_actions":[],"last_execution":[]})";
+        cup_llm_state->publish(llm_ready_msg);
+        std_msgs::msg::String voice_ready_msg;
+        voice_ready_msg.data = R"({"model_ready":true,"continuous":false,"route_to_llm":true,"llm_listening":false,"mode":"idle","last_result":"ready"})";
+        cup_voice_state->publish(voice_ready_msg);
+        phase = 10;
+      } else if (phase == 10 && llm_input->isVisible() && llm_input->isEnabled() && llm_voice_button->isEnabled()) {
+        llm_voice_button->click();
+        llm_input->setText(QString::fromUtf8("把杯子举到半空中"));
+        phase = 11;
+      } else if (phase == 11 && llm_voice_received && llm_send_button->isEnabled()) {
+        llm_send_button->click();
+        phase = 12;
+      } else if (phase == 12 && received_llm_prompt.find("把杯子举到半空中") != std::string::npos &&
+                 received_llm_prompt.find("\"auto_confirm\":true") != std::string::npos) {
+        std_msgs::msg::String llm_busy_msg;
+        llm_busy_msg.data = R"({"ready":true,"busy":true,"model":"qwen3:8b","status_message":"正在执行 1 步原子动作…","pending_actions":[],"last_execution":[]})";
+        cup_llm_state->publish(llm_busy_msg);
+        phase = 13;
+      } else if (phase == 13 && llm_cancel_button->isVisible() && llm_cancel_button->isEnabled()) {
+        llm_cancel_button->click();
+        phase = 14;
+      } else if (phase == 14 && llm_cancel_received) {
         app.quit();
       }
-      if (++ticks > 450) app.quit();
+      if (++ticks > 500) app.quit();
     });
     timer.start(30);
     app.exec();
@@ -300,7 +355,8 @@ int main(int argc, char **argv) {
       std::abs(last_pour_tilt_param - 95.0) < 0.1 && std::abs(last_pour_radial_param + 0.018) < 1e-4 &&
       enable_requests == 2 && disable_requests == 1 && last_pitch_param == 60.0 &&
       scan_entered_group_ok && scan_serve_received && scan_stop_received && scan_release_received &&
-      scan_back_to_groups_ok && scan_move_fwd_received && mode_resync_ok ? 0 : 1;
+      scan_back_to_groups_ok && scan_move_fwd_received && mode_resync_ok &&
+      received_llm_prompt.find("把杯子举到半空中") != std::string::npos && llm_voice_received && llm_cancel_received ? 0 : 1;
   }
   QPushButton *home_button = nullptr, *stop_button = nullptr, *release_button = nullptr;
   for (auto button : panel->findChildren<QPushButton *>()) {

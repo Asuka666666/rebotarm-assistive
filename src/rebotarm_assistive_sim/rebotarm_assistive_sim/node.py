@@ -158,6 +158,8 @@ class CupTransferNode(Node):
                                 callback_group=power_group)
         self.create_service(Trigger, "safety_stop", self._safety_stop)
         self.create_service(Trigger, "safety_release", self._safety_release)
+        self.primitive_result_pub = self.create_publisher(String, "primitive/result", latest)
+        self.create_subscription(String, "primitive/command", self._on_primitive_command, 10)
         self.scene_editable = not (
             self.runner and (self.runner.execute or self.runner.vision_topic or self.runner.cup_pair_topic)
         )
@@ -775,12 +777,43 @@ class CupTransferNode(Node):
         response.message = f"已启动：{label}"
         return response
 
+    def _on_primitive_command(self, msg: String):
+        req_id = ""
+        try:
+            payload = json.loads(msg.data)
+            if not isinstance(payload, dict):
+                raise ValueError("原子动作指令必须为 JSON 对象")
+            req_id = str(payload.get("request_id", ""))
+            if self.runner is None:
+                raise RuntimeError("当前未启用 MoveIt 规划器，无法执行原子动作")
+            self.runner.start(self.positions, primitive_spec=payload)
+            self.auto_pending = False
+            self.primitive_result_pub.publish(String(data=json.dumps({
+                "request_id": req_id,
+                "accepted": True,
+                "op": payload.get("op", ""),
+                "message": f"已启动原子动作: {payload.get('label', payload.get('op', ''))}",
+            }, ensure_ascii=False)))
+        except Exception as exc:
+            self.primitive_result_pub.publish(String(data=json.dumps({
+                "request_id": req_id,
+                "accepted": False,
+                "message": str(exc),
+            }, ensure_ascii=False)))
+
     def _safety_stop(self, _request, response):
         if self.runner:
             with self.runner.lock:
                 self.runner.stop.set()
-                self.runner.mouth_context = None
-                self.sim.holding_at_mouth = False
+                still_holding_hw = bool(
+                    self.runner.execute
+                    and self.runner.mouth_context is not None
+                    and self.runner.arm_state is not None
+                    and float(self.runner.arm_state[2]) < 0.038
+                )
+                if not still_holding_hw:
+                    self.runner.mouth_context = None
+                    self.sim.holding_at_mouth = False
                 self._latch_stop()
         else:
             self._latch_stop()
@@ -1192,16 +1225,32 @@ class CupTransferNode(Node):
             error_reason = self.runner.error_reason
         elif self.sim.result and not self.sim.result.startswith("Success:"):
             error_reason = self.sim.result
-        status_sig = (phase, error_reason, holding_at_mouth, locked, busy_now, state_machine)
+        runner_alive = bool(self.runner and self.runner.thread and self.runner.thread.is_alive())
+        completed_seq = int(getattr(self.runner, "completed_seq", 0)) if self.runner else 0
+        status_sig = (phase, error_reason, holding_at_mouth, locked, busy_now, runner_alive, completed_seq, state_machine)
         if not self._scene_dirty and status_sig == self._last_status_sig and (now_mono - self._last_status_pub_t) < 0.20:
             return
         self._scene_dirty = False
         self._last_status_sig = status_sig
         self._last_status_pub_t = now_mono
+        hold_ctx = self.runner.mouth_context if (self.runner and self.runner.mouth_context) else None
+        holding_mode = (
+            str(hold_ctx.get("mode", "mouth"))
+            if (holding_at_mouth and hold_ctx is not None)
+            else ""
+        )
+        held_xyz_m = None
+        if holding_at_mouth and hold_ctx is not None:
+            raw_held = hold_ctx.get("held_xyz") or hold_ctx.get("serve_mouth")
+            if raw_held is not None:
+                held_xyz_m = [round(float(v), 4) for v in raw_held]
         status_payload = {
             "session_id": self.session_id,
             "hardware_mode": bool(hardware_mode),
             "phase": phase,
+            "busy": bool(busy_now or runner_alive),
+            "state_machine": state_machine,
+            "completed_seq": completed_seq,
             "result": self.sim.result,
             "workflow_message": self.runner.message if self.runner else "",
             "error_reason": error_reason,
@@ -1210,11 +1259,17 @@ class CupTransferNode(Node):
                           [*observed["cup"], 0.0] if "cup" in observed else None),
             "cup_target_xy_m": [float(self.positions[0][0]), float(self.positions[0][1])],
             "tray_target_xy_m": [float(self.positions[1][0]), float(self.positions[1][1])],
+            "cup_a_xy_m": [float(self.positions[0][0]), float(self.positions[0][1])],
+            "cup_b_xy_m": [float(self.positions[1][0]), float(self.positions[1][1])],
             "place_target_xy_m": [float(self.target_xy[0]), float(self.target_xy[1])],
             "move_step_m": float(self.move_step_m),
             "mouth_xyz_m": [float(v) for v in self.mouth_xyz],
             "mouth_safety_distance_m": float(self.mouth_safety_dist_m),
             "holding_at_mouth": holding_at_mouth,
+            "holding_cup": holding_at_mouth,
+            "holding_mode": holding_mode,
+            "held_cup_id": str(hold_ctx.get("cup_id", "cup")) if (holding_at_mouth and hold_ctx) else "",
+            "held_xyz_m": held_xyz_m,
             "scene_editable": bool(self.scene_editable),
             "peak_cup_base_z_m": self.sim.peak_lift,
             "safety_latched": locked,

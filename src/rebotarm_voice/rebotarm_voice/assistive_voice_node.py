@@ -24,6 +24,13 @@ from std_msgs.msg import String
 from std_srvs.srv import Trigger
 
 from .assistive_commands import ENGLISH_INITIAL_PROMPT, ParsedVoiceCommand, parse_assistive_command
+from .llm_planner import check_hard_safety_stop
+
+LLM_ZH_INITIAL_PROMPT = (
+    "以下是辅助机械臂控制语音指令，请输出简体中文："
+    "把杯子送到我面前，把杯子举到半空中，把杯子放到我的脸的右上方，向左下移5厘米，"
+    "把两个杯子交换位置，把A杯的水倒进B杯，放到托盘上，放到右上角，放回去，机械臂归位，急停，停下来，stop。"
+)
 
 
 ACTION_SERVICES = {
@@ -59,6 +66,8 @@ class AssistiveVoiceNode(Node):
         self.declare_parameter("wake_word", "")
         self.declare_parameter("min_avg_logprob", -1.1)
         self.declare_parameter("max_no_speech_prob", 0.65)
+        self.declare_parameter("route_to_llm", False)
+        self.declare_parameter("llm_language", "zh")
 
         self.ns = "/" + self.get_parameter("cup_namespace").value.strip("/")
         self.model_size = str(self.get_parameter("model_size").value)
@@ -75,6 +84,8 @@ class AssistiveVoiceNode(Node):
         self.wake_word = str(self.get_parameter("wake_word").value)
         self.min_avg_logprob = float(self.get_parameter("min_avg_logprob").value)
         self.max_no_speech_prob = float(self.get_parameter("max_no_speech_prob").value)
+        self.route_to_llm = bool(self.get_parameter("route_to_llm").value)
+        self.llm_language = str(self.get_parameter("llm_language").value).strip()
 
         self.cb = ReentrantCallbackGroup()
         self.lock = threading.RLock()
@@ -96,6 +107,7 @@ class AssistiveVoiceNode(Node):
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.state_pub = self.create_publisher(String, f"{self.ns}/voice/state", latched)
         self.transcript_pub = self.create_publisher(String, f"{self.ns}/voice/transcript", 10)
+        self.llm_prompt_pub = self.create_publisher(String, f"{self.ns}/llm/prompt", 10)
         self.create_subscription(String, f"{self.ns}/status", self._on_cup_status, latched, callback_group=self.cb)
         self.create_subscription(String, f"{self.ns}/voice/simulate_text", self._on_simulated_text, 10,
                                  callback_group=self.cb)
@@ -109,6 +121,7 @@ class AssistiveVoiceNode(Node):
         )
 
         self.create_service(Trigger, f"{self.ns}/voice/listen", self._srv_listen, callback_group=self.cb)
+        self.create_service(Trigger, f"{self.ns}/voice/listen_llm", self._srv_listen_llm, callback_group=self.cb)
         self.create_service(Trigger, f"{self.ns}/voice/toggle_continuous", self._srv_toggle_continuous,
                             callback_group=self.cb)
 
@@ -129,6 +142,8 @@ class AssistiveVoiceNode(Node):
                 "model_size": self.model_size,
                 "mode": self.mode,
                 "continuous": self.continuous,
+                "route_to_llm": self.route_to_llm,
+                "llm_listening": self.mode == "listening_llm",
                 "last_transcript": self.last_transcript,
                 "last_action": self.last_action,
                 "last_result": self.last_result,
@@ -169,8 +184,9 @@ class AssistiveVoiceNode(Node):
                 self.model_ready = True
                 self.mode = "idle"
                 self.error = ""
-                self.last_result = f"离线 Whisper ({self.model_size}, EN) 已就绪"
-            self.get_logger().info(f"Offline Whisper model '{self.model_size}' loaded (English commands ready).")
+                lang_tag = "中英/LLM" if self.route_to_llm else "EN"
+                self.last_result = f"离线 Whisper ({self.model_size}, {lang_tag}) 已就绪"
+            self.get_logger().info(f"Offline Whisper model '{self.model_size}' loaded (route_to_llm={self.route_to_llm}).")
         except Exception as exc:
             with self.lock:
                 self.model_ready = False
@@ -190,13 +206,19 @@ class AssistiveVoiceNode(Node):
             return None
         return int(dev) if dev.isdigit() else dev
 
-    def _transcribe_waveform(self, waveform: np.ndarray) -> tuple[str, str]:
+    def _transcribe_waveform(self, waveform: np.ndarray, *, for_llm: bool = False) -> tuple[str, str]:
         if self.model is None:
             return "", "Whisper 模型尚未就绪"
+        if for_llm:
+            lang = self.llm_language or None
+            init_prompt = LLM_ZH_INITIAL_PROMPT
+        else:
+            lang = "en"
+            init_prompt = ENGLISH_INITIAL_PROMPT
         segments, _ = self.model.transcribe(
             waveform,
-            language="en",
-            initial_prompt=ENGLISH_INITIAL_PROMPT,
+            language=lang,
+            initial_prompt=init_prompt,
             beam_size=3,
             temperature=0.0,
             repetition_penalty=1.15,
@@ -208,7 +230,7 @@ class AssistiveVoiceNode(Node):
         segments = list(segments)
         text = " ".join(s.text.strip() for s in segments if s.text.strip()).strip()
         if not text:
-            return "", "未检测到清晰英文语音"
+            return "", "未检测到清晰语音" if for_llm else "未检测到清晰英文语音"
         min_lp = min(s.avg_logprob for s in segments)
         max_nsp = max(s.no_speech_prob for s in segments)
         if min_lp < self.min_avg_logprob or max_nsp > self.max_no_speech_prob:
@@ -351,13 +373,30 @@ class AssistiveVoiceNode(Node):
         self.get_logger().info(f"[Voice] {transcript!r} -> {cmd.action} ({cmd.label_zh}) => {result}")
         self._publish_state()
 
-    def _handle_transcript(self, text: str, rejection: str = ""):
+    def _handle_transcript(self, text: str, rejection: str = "", *, for_llm: bool = False):
         self.transcript_pub.publish(String(data=text))
         if rejection:
             with self.lock:
                 self.last_transcript = text
                 self.last_action = ""
                 self.last_result = rejection
+            self._publish_state()
+            return
+        if for_llm:
+            # Always keep millisecond hard safety stop bypass before LLM.
+            if check_hard_safety_stop(text):
+                self._dispatch_command(
+                    ParsedVoiceCommand("safety_stop", "软件急停", is_safety=True),
+                    text,
+                )
+                return
+            payload = json.dumps({"prompt": text, "auto_confirm": True, "source": "voice"}, ensure_ascii=False)
+            self.llm_prompt_pub.publish(String(data=payload))
+            with self.lock:
+                self.last_transcript = text
+                self.last_action = "转交本地大模型"
+                self.last_result = f"已语音发送给大模型：「{text}」"
+            self.get_logger().info(f"[Voice->LLM] {text!r}")
             self._publish_state()
             return
         cmd = parse_assistive_command(text, wake_word=self.wake_word)
@@ -374,14 +413,28 @@ class AssistiveVoiceNode(Node):
         text = msg.data.strip()
         if not text:
             return
-        threading.Thread(target=self._handle_transcript, args=(text, ""), daemon=True).start()
+        use_llm = self.route_to_llm
+        if text.lower().startswith("llm:"):
+            text = text[4:].strip()
+            use_llm = True
+        if not text:
+            return
+        threading.Thread(
+            target=self._handle_transcript,
+            args=(text, ""),
+            kwargs={"for_llm": use_llm},
+            daemon=True,
+        ).start()
 
-    def _single_listen_worker(self):
+    def _single_listen_worker(self, *, for_llm: bool = False):
         try:
             with self.lock:
-                self.mode = "listening"
+                self.mode = "listening_llm" if for_llm else "listening"
                 self.error = ""
-                self.last_result = "正在聆听，请说英文指令…"
+                self.last_result = (
+                    "正在聆听大模型语音指令（请说中文或英文）…"
+                    if for_llm else "正在聆听，请说英文指令…"
+                )
             self._publish_state()
 
             waveform, err = self._record_single_utterance()
@@ -391,10 +444,10 @@ class AssistiveVoiceNode(Node):
                 return
             with self.lock:
                 self.mode = "transcribing"
-                self.last_result = "正在离线识别…"
+                self.last_result = "正在离线 Whisper 识别…"
             self._publish_state()
-            text, rej = self._transcribe_waveform(waveform)
-            self._handle_transcript(text, rej)
+            text, rej = self._transcribe_waveform(waveform, for_llm=for_llm)
+            self._handle_transcript(text, rej, for_llm=for_llm)
         finally:
             with self.lock:
                 self.mode = "continuous" if self.continuous else ("idle" if self.model_ready else "error")
@@ -451,8 +504,8 @@ class AssistiveVoiceNode(Node):
                                 with self.lock:
                                     self.mode = "transcribing"
                                 self._publish_state()
-                                text, rej = self._transcribe_waveform(audio)
-                                self._handle_transcript(text, rej)
+                                text, rej = self._transcribe_waveform(audio, for_llm=self.route_to_llm)
+                                self._handle_transcript(text, rej, for_llm=self.route_to_llm)
                             with self.lock:
                                 self.mode = "continuous" if self.continuous else "idle"
                             self._publish_state()
@@ -466,19 +519,36 @@ class AssistiveVoiceNode(Node):
             self._publish_state()
 
     def _srv_listen(self, _req, res):
+        return self._start_single_listen(res, for_llm=self.route_to_llm)
+
+    def _srv_listen_llm(self, _req, res):
+        return self._start_single_listen(res, for_llm=True)
+
+    def _start_single_listen(self, res, *, for_llm: bool):
         with self.lock:
             if not self.model_ready:
                 res.success, res.message = False, "离线 Whisper 模型仍在加载中，请稍候"
                 return res
             if self.continuous:
-                res.success, res.message = True, "当前已开启持续免手监听，请直接说英文指令"
+                res.success, res.message = True, (
+                    "当前已开启持续免手监听，请直接说话"
+                    if for_llm else "当前已开启持续免手监听，请直接说英文指令"
+                )
                 return res
             if self._worker_thread and self._worker_thread.is_alive():
                 res.success, res.message = False, "正在聆听或识别中，请稍候"
                 return res
-            self._worker_thread = threading.Thread(target=self._single_listen_worker, daemon=True)
+            self._worker_thread = threading.Thread(
+                target=self._single_listen_worker,
+                kwargs={"for_llm": for_llm},
+                daemon=True,
+            )
             self._worker_thread.start()
-        res.success, res.message = True, "开始录音，请清晰说出英文指令（如 drink / tray / left / stop）"
+        res.success = True
+        res.message = (
+            "开始录音，请直接说出中文或英文指令（识别后自动交给本地大模型）"
+            if for_llm else "开始录音，请清晰说出英文指令（如 drink / tray / left / stop）"
+        )
         return res
 
     def _srv_toggle_continuous(self, _req, res):

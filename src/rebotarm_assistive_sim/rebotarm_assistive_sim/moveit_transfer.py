@@ -1345,7 +1345,9 @@ class MoveItTransfer:
             steps.append(hold("HoldAtMouth", 0.6, steps[-1].phase.path[-1], CLOSED, CLOSED))
 
             context = {
+                "mode": "mouth",
                 "mouth_xyz": (mx, my, mz),
+                "held_xyz": (float(cup_serve_x), float(cup_serve_y), float(serve_tcp_z)),
                 "safety_dist_m": safety_dist,
                 "pre_mouth": pre_mouth.tolist(),
                 "serve_mouth": serve_mouth.tolist(),
@@ -1381,6 +1383,12 @@ class MoveItTransfer:
         grasp_radial_offset_m=0.0,
     ):
         """Slowly retract straight away from face, then return the held cup upright to the table/tray."""
+        if context.get("mode") == "air_hold" or "mouth_xyz" not in context:
+            return self.plan_place_held_cup(
+                sim, start, context,
+                place_z_offset_m=place_z_offset_m,
+                grasp_radial_offset_m=grasp_radial_offset_m,
+            )
         pitch_deg = float(context["pitch_deg"])
         mouth_xyz = tuple(context["mouth_xyz"])
         pre_mouth = np.asarray(context["pre_mouth"], dtype=float)
@@ -1470,6 +1478,435 @@ class MoveItTransfer:
             q = steps[-1].phase.path[-1]
             steps.append(hold("Release", 1.5, q, CLOSED, OPEN))
             self._commit([_cup("base_link", (*return_xy, place_base_z + CUP_HEIGHT / 2))], [detached], touch)
+            carrying = False
+            steps.append(at("Retreat", place, place_high, place_ori, OPEN, 2.0, 4, q))
+            steps.append(hold("Settle", 1.0, steps[-1].phase.path[-1], OPEN, OPEN))
+            return steps
+        finally:
+            self._commit(
+                [_remove(obj.id) for obj in (*support, *head_objs)] + [_remove(CUP_ID)],
+                [detached] if carrying else [],
+                original,
+                cleanup=True,
+            )
+
+    def plan_pick_and_hold(
+        self,
+        sim,
+        start,
+        target_xyz,
+        *,
+        grasp_z_offset_m=0.0,
+        grasp_radial_offset_m=0.0,
+        radial_pitch_deg=DEFAULT_RADIAL_PITCH_DEG,
+        actual_opening=OPEN,
+        actual_start=None,
+        auto_radial_compensation=True,
+    ):
+        """Atomic primitive: grasp cup upright and hold it steadily at a safe 3D point in mid-air."""
+        pitch_deg = float(radial_pitch_deg)
+        if not MIN_GRASP_PITCH_DEG <= pitch_deg <= MAX_GRASP_PITCH_DEG:
+            raise ValueError(f"抓取角度 {pitch_deg:.1f}° 超出允许范围 [{MIN_GRASP_PITCH_DEG:.0f}°, {MAX_GRASP_PITCH_DEG:.0f}°]")
+        tx, ty, tz = map(float, target_xyz)
+        if math.hypot(tx, ty) < 0.12:
+            raise RuntimeError("空中悬停目标距机械臂底座过近（至少 12 cm）")
+        if tz < 0.08:
+            raise RuntimeError(f"空中悬停高度过低 ({tz * 100:.1f} cm < 8 cm)")
+
+        side_push = pitch_deg <= SIDE_PUSH_MAX_PITCH_DEG
+        original = self._allowed_collisions()
+        mounted = self._allow_contacts(deepcopy(original), [("base_link", "assistive_table")])
+        touch = self._allow_contacts(deepcopy(mounted), [(CUP_ID, link) for link in TOUCH_LINKS])
+        support = self._support(sim)
+        detached = AttachedCollisionObject(link_name=ATTACH_LINK, object=_remove(CUP_ID))
+        limits = np.array([sim.model.joint(name).range for name in ARM_JOINTS])
+        data = mujoco.MjData(sim.model)
+        data.qpos[sim.finger_qpos] = (OPEN, -OPEN)
+
+        pick_on_tray = bool(getattr(sim, "pick_on_tray", False))
+        pick_base_z = TRAY_FLOOR if pick_on_tray else 0.0
+        eff_radial = effective_radial_offset(
+            grasp_radial_offset_m, pitch_deg, auto_compensate=auto_radial_compensation,
+        )
+        pick_tcp_xy = _shift_radial(sim.pick, eff_radial)
+        r_cup = math.hypot(float(sim.pick[0]), float(sim.pick[1]))
+        eff_grasp_z_off = effective_z_offset(
+            grasp_z_offset_m, r_cup, pitch_deg, eff_radial, sag_compensate=auto_radial_compensation,
+        )
+        grasp_z = GRASP_HEIGHT + pick_base_z + eff_grasp_z_off
+        pick_high_z = max(0.190, grasp_z + 0.065)
+        attached_cup_z = pick_base_z + CUP_HEIGHT / 2 + (eff_grasp_z_off if auto_radial_compensation else 0.0)
+
+        hold_tcp_xy = _shift_radial((tx, ty), eff_radial)
+        hold_tcp_z = max(0.08, tz)
+        grasp_yaw, grasp_ori = _radial_orientation(pick_tcp_xy, pitch_deg)
+        hold_yaw, hold_ori = _radial_orientation(hold_tcp_xy, pitch_deg)
+
+        if side_push and r_cup < MIN_SIDE_PUSH_CUP_RADIUS_M:
+            raise RuntimeError(
+                f"杯子距底座仅 {r_cup * 100:.1f} cm，{pitch_deg:.0f}° 水平侧推退让空间不足，请切换为自动抓取角"
+            )
+        r_pre = max(0.215, r_cup - SIDE_PUSH_BACKOFF_M)
+        pre_push = np.array((r_pre * math.cos(grasp_yaw), r_pre * math.sin(grasp_yaw), grasp_z))
+        pre_high = np.array((r_pre * math.cos(grasp_yaw), r_pre * math.sin(grasp_yaw), pick_high_z))
+        pick = np.array((*pick_tcp_xy, grasp_z))
+        pick_high = np.array((*pick_tcp_xy, pick_high_z))
+        hold_pt = np.array((*hold_tcp_xy, hold_tcp_z))
+
+        def at(name, first, last, ori, jaw, minimum_time, subdivisions, seed):
+            targets = []
+            for xyz in np.linspace(first, last, subdivisions + 1)[1:]:
+                seed = sim._solve(xyz, ori, seed, data, limits)
+                targets.append(seed)
+            prev = steps[-1].phase.path[-1] if steps else start
+            return self._motion_step(name, prev, targets, jaw, minimum_time)
+
+        def hold(name, seconds, q, jaw_start, jaw_end):
+            return TransferStep(Phase(name, seconds, np.asarray(q).reshape(1, -1), jaw_start, jaw_end))
+
+        carrying = False
+        try:
+            self._commit([*support, _cup("base_link", (*sim.pick, pick_base_z + CUP_HEIGHT / 2))], acm=mounted)
+            if actual_start is not None and not np.array_equal(actual_start, start):
+                self._check_start(actual_start, actual_opening)
+                self._check_start(actual_start, OPEN)
+            self._check_start(start, actual_opening)
+            self._check_start(start, OPEN)
+            open_sec = 0.2 if abs(actual_opening - OPEN) < 0.002 else 1.2
+            steps = [hold("Open", open_sec, start, actual_opening, OPEN)]
+            pre_seed = np.array([grasp_yaw, -0.85, -1.0, 0.35, 0.0, 0.0])
+            if side_push:
+                pre_high_q = sim._solve(pre_high, grasp_ori, pre_seed, data, limits)
+                steps.append(self._motion_step("Transit", start, [pre_high_q], OPEN, 3.0))
+                self._commit(acm=touch)
+                pre_q = sim._solve(pre_push, grasp_ori, pre_high_q, data, limits)
+                steps.append(self._motion_step("PrePushLower", pre_high_q, [pre_q], OPEN, 2.0))
+                steps.append(at("HorizontalPushIn", pre_push, pick, grasp_ori, OPEN, 2.2, 4, pre_q))
+            else:
+                pick_high_q = sim._solve(pick_high, grasp_ori, pre_seed, data, limits)
+                steps.append(self._motion_step("Transit", start, [pick_high_q], OPEN, 3.0))
+                self._commit(acm=touch)
+                steps.append(at("Approach", pick_high, pick, grasp_ori, OPEN, 2.4, 4, pick_high_q))
+            q = steps[-1].phase.path[-1]
+            steps.append(hold("Grasp", 1.5, q, OPEN, CLOSED))
+
+            cup_center = np.array((*sim.pick, attached_cup_z))
+            tcp_offset = np.array((-0.016, 0.0, 0.0))
+            attached_local_pos = tcp_offset + grasp_ori.T @ (cup_center - pick)
+            attached_local_quat = Rotation.from_matrix(grasp_ori.T).as_quat()
+            attached_cup = _cup(ATTACH_LINK, attached_local_pos, attached_local_quat)
+            self._commit(attached=[AttachedCollisionObject(
+                link_name=ATTACH_LINK, object=attached_cup, touch_links=list(TOUCH_LINKS),
+            )], acm=mounted)
+            carrying = True
+
+            steps.append(at("Lift", pick, pick_high, grasp_ori, CLOSED, 2.2, 4, q))
+            hold_seeds = (
+                steps[-1].phase.path[-1],
+                np.array([hold_yaw, -0.60, -0.75, 0.30, 0.0, 0.0]),
+                np.array([hold_yaw, -0.35, -0.35, 0.30, 0.0, 0.0]),
+                np.array([hold_yaw, -0.85, -0.40, 0.20, 0.0, 0.0]),
+            )
+            hold_q = None
+            last_exc = None
+            for seed in hold_seeds:
+                try:
+                    hold_q = sim._solve(hold_pt, hold_ori, seed, data, limits)
+                    break
+                except ValueError as exc:
+                    last_exc = exc
+            if hold_q is None:
+                raise RuntimeError(
+                    f"空中目标 ({tx * 100:.1f}, {ty * 100:.1f}, {tz * 100:.1f}) cm 超出机械臂物理可达范围"
+                ) from last_exc
+            if np.linalg.norm(hold_pt - pick_high) > 0.008:
+                steps.append(self._motion_step("MoveToAirHold", steps[-1].phase.path[-1], [hold_q], CLOSED, 2.4))
+            steps.append(hold("HoldInAir", 0.5, steps[-1].phase.path[-1], CLOSED, CLOSED))
+
+            context = {
+                "mode": "air_hold",
+                "held_xyz": (tx, ty, hold_tcp_z),
+                "serve_mouth": hold_pt.tolist(),
+                "pre_mouth": hold_pt.tolist(),
+                "serve_ori": hold_ori.tolist(),
+                "pitch_deg": pitch_deg,
+                "return_xy": (float(sim.pick[0]), float(sim.pick[1])),
+                "return_on_tray": pick_on_tray,
+                "tray_xy": (float(sim.tray[0]), float(sim.tray[1])),
+                "grasp_z": float(grasp_z),
+                "pick_base_z": float(pick_base_z),
+                "attached_local_pos": attached_local_pos.tolist(),
+                "attached_local_quat": attached_local_quat.tolist(),
+                "auto_radial_compensation": bool(auto_radial_compensation),
+            }
+            return steps, context
+        finally:
+            self._commit(
+                [_remove(obj.id) for obj in support] + [_remove(CUP_ID)],
+                [detached] if carrying else [],
+                original,
+                cleanup=True,
+            )
+
+    def plan_move_held_cup(
+        self,
+        sim,
+        start,
+        context,
+        target_xyz,
+        *,
+        grasp_radial_offset_m=0.0,
+    ):
+        """Atomic primitive: move an already-held cup smoothly to a new safe 3D point in mid-air."""
+        pitch_deg = float(context["pitch_deg"])
+        auto_radial_comp = bool(context["auto_radial_compensation"])
+        tx, ty, tz = map(float, target_xyz)
+        if math.hypot(tx, ty) < 0.12:
+            raise RuntimeError("空中目标距机械臂底座过近（至少 12 cm）")
+        if tz < 0.08:
+            raise RuntimeError(f"空中目标高度过低 ({tz * 100:.1f} cm < 8 cm)")
+
+        original = self._allowed_collisions()
+        mounted = self._allow_contacts(deepcopy(original), [("base_link", "assistive_table")])
+        support = self._support(sim)
+        detached = AttachedCollisionObject(link_name=ATTACH_LINK, object=_remove(CUP_ID))
+        limits = np.array([sim.model.joint(name).range for name in ARM_JOINTS])
+        data = mujoco.MjData(sim.model)
+        data.qpos[sim.finger_qpos] = (CLOSED, -CLOSED)
+
+        eff_radial = effective_radial_offset(
+            grasp_radial_offset_m, pitch_deg, auto_compensate=auto_radial_comp,
+        )
+        hold_tcp_xy = _shift_radial((tx, ty), eff_radial)
+        hold_pt = np.array((*hold_tcp_xy, tz))
+        hold_yaw, hold_ori = _radial_orientation(hold_tcp_xy, pitch_deg)
+
+        carrying = False
+        try:
+            attached_cup = _cup(
+                ATTACH_LINK,
+                np.asarray(context["attached_local_pos"], dtype=float),
+                np.asarray(context["attached_local_quat"], dtype=float),
+            )
+            self._commit(
+                [*support],
+                [AttachedCollisionObject(link_name=ATTACH_LINK, object=attached_cup, touch_links=list(TOUCH_LINKS))],
+                acm=mounted,
+            )
+            carrying = True
+            self._check_start(start, CLOSED)
+            hold_seeds = (
+                start,
+                np.array([hold_yaw, -0.60, -0.75, 0.30, 0.0, 0.0]),
+                np.array([hold_yaw, -0.35, -0.35, 0.30, 0.0, 0.0]),
+                np.array([hold_yaw, -0.85, -0.40, 0.20, 0.0, 0.0]),
+            )
+            hold_q = None
+            last_exc = None
+            for seed in hold_seeds:
+                try:
+                    hold_q = sim._solve(hold_pt, hold_ori, seed, data, limits)
+                    break
+                except ValueError as exc:
+                    last_exc = exc
+            if hold_q is None:
+                raise RuntimeError(
+                    f"空中目标 ({tx * 100:.1f}, {ty * 100:.1f}, {tz * 100:.1f}) cm 超出机械臂物理可达范围"
+                ) from last_exc
+            steps = [
+                self._motion_step("MoveHeldCup", start, [hold_q], CLOSED, 2.2),
+                TransferStep(Phase("HoldInAir", 0.4, np.asarray(hold_q).reshape(1, -1), CLOSED, CLOSED)),
+            ]
+            new_ctx = dict(context)
+            new_ctx["mode"] = "air_hold"
+            new_ctx["held_xyz"] = (tx, ty, tz)
+            new_ctx["serve_mouth"] = hold_pt.tolist()
+            new_ctx["pre_mouth"] = hold_pt.tolist()
+            new_ctx["serve_ori"] = hold_ori.tolist()
+            return steps, new_ctx
+        finally:
+            self._commit(
+                [_remove(obj.id) for obj in support] + [_remove(CUP_ID)],
+                [detached] if carrying else [],
+                original,
+                cleanup=True,
+            )
+
+    def plan_move_arm_relative(
+        self,
+        sim,
+        start,
+        jaw,
+        *,
+        delta_xyz=(0.0, 0.0, 0.0),
+        target_xyz=None,
+        height_m=None,
+    ):
+        """Atomic primitive: move the arm TCP directly from its live FK pose without cup detection or gripper change."""
+        limits = np.array([sim.model.joint(name).range for name in ARM_JOINTS])
+        data = mujoco.MjData(sim.model)
+        jaw_val = float(np.clip(jaw, 0.0, 0.05))
+        data.qpos[sim.arm_qpos] = start
+        data.qpos[sim.finger_qpos] = (jaw_val, -jaw_val)
+        mujoco.mj_kinematics(sim.model, data)
+        tcp = data.site("grasp_center")
+        cur_xyz = tcp.xpos.copy()
+        cur_ori = tcp.xmat.reshape(3, 3).copy()
+
+        if target_xyz is not None:
+            tx, ty, tz = map(float, target_xyz)
+        else:
+            dx, dy, dz = map(float, delta_xyz)
+            tx = float(cur_xyz[0]) + dx
+            ty = float(cur_xyz[1]) + dy
+            tz = float(height_m) if height_m is not None else (float(cur_xyz[2]) + dz)
+
+        if not all(math.isfinite(v) for v in (tx, ty, tz)):
+            raise ValueError("机械臂目标坐标必须为有限数值")
+        if math.hypot(tx, ty) < 0.12:
+            raise RuntimeError("机械臂目标距底座过近（至少 12 cm）")
+        if tz < 0.08:
+            raise RuntimeError(f"机械臂目标高度过低 ({tz * 100:.1f} cm < 8 cm)，会撞到桌面")
+
+        target_pt = np.array((tx, ty, tz), dtype=float)
+        cur_pitch = float(np.clip(math.degrees(math.asin(float(np.clip(-cur_ori[2, 0], -1.0, 1.0)))), -20.0, 65.0))
+        rad_yaw, rad_ori = _radial_orientation((tx, ty), cur_pitch)
+
+        original = self._allowed_collisions()
+        mounted = self._allow_contacts(deepcopy(original), [("base_link", "assistive_table")])
+        support = [obj for obj in self._support(sim) if obj.id == "assistive_table"]
+        try:
+            self._commit(support, acm=mounted)
+            self._check_start(start, jaw_val)
+            goal_q = None
+            last_exc = None
+            candidates = (
+                (cur_ori, start),
+                (rad_ori, start),
+                (rad_ori, np.array([rad_yaw, -0.60, -0.75, 0.30, 0.0, 0.0])),
+                (rad_ori, np.array([rad_yaw, -0.35, -0.35, 0.30, 0.0, 0.0])),
+            )
+            for ori, seed in candidates:
+                try:
+                    goal_q = sim._solve(target_pt, ori, seed, data, limits)
+                    break
+                except ValueError as exc:
+                    last_exc = exc
+            if goal_q is None:
+                raise RuntimeError(
+                    f"机械臂目标 ({tx * 100:.1f}, {ty * 100:.1f}, {tz * 100:.1f}) cm 超出物理可达范围"
+                ) from last_exc
+            steps = [self._motion_step("MoveArm", start, [goal_q], jaw_val, 2.2)]
+            return steps, (round(tx, 4), round(ty, 4), round(tz, 4))
+        finally:
+            self._commit([_remove(obj.id) for obj in support], [], original, cleanup=True)
+
+    def plan_place_held_cup(
+        self,
+        sim,
+        start,
+        context,
+        *,
+        target_xy=None,
+        place_on_tray=None,
+        place_z_offset_m=0.0,
+        grasp_radial_offset_m=0.0,
+    ):
+        """Atomic primitive: lower an already-held cup onto any safe tabletop XY (or original spot) and release."""
+        if context.get("mode") != "air_hold" and "mouth_xyz" in context and target_xy is None:
+            return self.plan_retract_from_mouth(
+                sim, start, context,
+                place_z_offset_m=place_z_offset_m,
+                grasp_radial_offset_m=grasp_radial_offset_m,
+            )
+        pitch_deg = float(context["pitch_deg"])
+        dest_xy = tuple(float(v) for v in (target_xy if target_xy is not None else context["return_xy"]))
+        dest_on_tray = bool(context["return_on_tray"] if place_on_tray is None else place_on_tray)
+        auto_radial_comp = bool(context["auto_radial_compensation"])
+        grasp_z = float(context["grasp_z"])
+        pick_base_z = float(context["pick_base_z"])
+
+        original = self._allowed_collisions()
+        mounted = self._allow_contacts(deepcopy(original), [("base_link", "assistive_table")])
+        touch = self._allow_contacts(deepcopy(mounted), [(CUP_ID, link) for link in TOUCH_LINKS])
+        support = self._support(sim)
+        head_objs = _head_obstacles(tuple(context["mouth_xyz"])) if "mouth_xyz" in context else []
+        detached = AttachedCollisionObject(link_name=ATTACH_LINK, object=_remove(CUP_ID))
+        limits = np.array([sim.model.joint(name).range for name in ARM_JOINTS])
+        data = mujoco.MjData(sim.model)
+        data.qpos[sim.finger_qpos] = (CLOSED, -CLOSED)
+
+        eff_radial = effective_radial_offset(
+            grasp_radial_offset_m, pitch_deg, auto_compensate=auto_radial_comp,
+        )
+        eff_place_radial = effective_place_radial_offset(
+            grasp_radial_offset_m, pitch_deg, auto_compensate=auto_radial_comp,
+        )
+        place_base_z = TRAY_FLOOR if dest_on_tray else 0.0
+
+        def _build_place_target(radial_off):
+            xy = _shift_radial(dest_xy, radial_off)
+            r_cur = math.hypot(xy[0], xy[1])
+            z_off = effective_z_offset(
+                place_z_offset_m, r_cur, pitch_deg, radial_off, sag_compensate=auto_radial_comp,
+            )
+            pz = GRASP_HEIGHT + place_base_z + 0.008 + z_off
+            if not auto_radial_comp:
+                pz = max(pz, place_base_z + (grasp_z - pick_base_z) + 0.006)
+            _, phz = _high_heights(grasp_z, pz)
+            pyaw, pori = _radial_orientation(xy, pitch_deg)
+            return pyaw, pori, np.array((*xy, pz)), np.array((*xy, phz))
+
+        place_yaw, place_ori, place, place_high = _build_place_target(eff_place_radial)
+        if abs(eff_place_radial - eff_radial) > 1e-6:
+            try:
+                probe_seed = np.array([place_yaw, -0.85, -1.0, 0.35, 0.0, 0.0])
+                q_ph = sim._solve(place_high, place_ori, probe_seed, data, limits)
+                sim._solve(place, place_ori, q_ph, data, limits)
+            except ValueError:
+                place_yaw, place_ori, place, place_high = _build_place_target(eff_radial)
+
+        def at(name, first, last, ori, jaw, minimum_time, subdivisions, seed, *, near_face=False):
+            targets = []
+            for xyz in np.linspace(first, last, subdivisions + 1)[1:]:
+                seed = sim._solve(xyz, ori, seed, data, limits)
+                targets.append(seed)
+            prev = steps[-1].phase.path[-1] if steps else start
+            return self._motion_step(name, prev, targets, jaw, minimum_time, near_face=near_face)
+
+        def hold(name, seconds, q, jaw_start, jaw_end):
+            return TransferStep(Phase(name, seconds, np.asarray(q).reshape(1, -1), jaw_start, jaw_end))
+
+        carrying = False
+        try:
+            attached_cup = _cup(
+                ATTACH_LINK,
+                np.asarray(context["attached_local_pos"], dtype=float),
+                np.asarray(context["attached_local_quat"], dtype=float),
+            )
+            self._commit(
+                [*support, *head_objs],
+                [AttachedCollisionObject(link_name=ATTACH_LINK, object=attached_cup, touch_links=list(TOUCH_LINKS))],
+                acm=mounted,
+            )
+            carrying = True
+            self._check_start(start, CLOSED)
+            steps = []
+            if context.get("mode") != "air_hold" and "mouth_xyz" in context:
+                serve_mouth = np.asarray(context["serve_mouth"], dtype=float)
+                pre_mouth = np.asarray(context["pre_mouth"], dtype=float)
+                serve_ori = np.asarray(context["serve_ori"], dtype=float)
+                steps.append(at(
+                    "NearFaceRetract", serve_mouth, pre_mouth, serve_ori, CLOSED, 2.4, 4, start, near_face=True,
+                ))
+            place_seed = np.array([place_yaw, -0.85, -1.0, 0.35, 0.0, 0.0])
+            place_high_q = sim._solve(place_high, place_ori, place_seed, data, limits)
+            prev_q = steps[-1].phase.path[-1] if steps else start
+            steps.append(self._motion_step("PlaceTransfer", prev_q, [place_high_q], CLOSED, 2.6))
+            steps.append(at("Lower", place_high, place, place_ori, CLOSED, 2.4, 4, place_high_q))
+            q = steps[-1].phase.path[-1]
+            steps.append(hold("Release", 1.5, q, CLOSED, OPEN))
+            self._commit([_cup("base_link", (*dest_xy, place_base_z + CUP_HEIGHT / 2))], [detached], touch)
             carrying = False
             steps.append(at("Retreat", place, place_high, place_ori, OPEN, 2.0, 4, q))
             steps.append(hold("Settle", 1.0, steps[-1].phase.path[-1], OPEN, OPEN))

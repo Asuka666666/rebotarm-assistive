@@ -5,6 +5,7 @@ import math
 from pathlib import Path
 import threading
 import time
+from types import SimpleNamespace
 
 from action_msgs.msg import GoalStatus
 from control_msgs.action import FollowJointTrajectory, GripperCommand
@@ -22,6 +23,13 @@ from std_msgs.msg import String
 from std_srvs.srv import Trigger
 import yaml
 
+from .atomic_primitives import (
+    MIN_CUP_SEPARATION_M,
+    TABLE_REGION_COORDS_M,
+    clamp_table_xy,
+    find_free_table_spot,
+    validate_air_xyz,
+)
 from .moveit_transfer import (
     DEFAULT_MOUTH_SAFETY_DIST_M,
     DEFAULT_RADIAL_PITCH_DEG,
@@ -83,6 +91,10 @@ PHASE_LABELS = {
     "TransferToMouth": "平稳抬升至嘴部前方",
     "NearFaceApproach": "近脸安全限速接近",
     "HoldAtMouth": "嘴边稳态保持（请饮水）",
+    "MoveToAirHold": "平稳移至空中悬停位",
+    "HoldInAir": "空中稳态保持",
+    "MoveHeldCup": "空中移动手中杯子",
+    "PlaceTransfer": "携杯移至放置位上方",
     "NearFaceRetract": "近脸安全限速后撤",
     "ReturnTransfer": "携杯返回桌面",
     "HeadObserve": "移动至头部观测位",
@@ -165,6 +177,7 @@ class TransferRun:
         self.sent_motion = False
         self.in_motion = False
         self.mouth_context = None
+        self.completed_seq = 0
         self._recommend_sim = None
         self._recommend_cache = None
         node.declare_parameter("hardware_joint_states_topic", "/rebotarm/joint_states")
@@ -1008,7 +1021,7 @@ class TransferRun:
 
     def start(self, positions, *, home_only=False, target_xy=None, relative_delta=None, task_label="",
               serve_mouth_xyz=None, mouth_safety_dist_m=DEFAULT_MOUTH_SAFETY_DIST_M, retract_mouth=False,
-              locate_head=False, pour_direction=None):
+              locate_head=False, pour_direction=None, primitive_spec=None):
         with self.lock:
             if self.node.safety_latched:
                 raise RuntimeError("已触发软件急停锁止，请先点击「解除软件锁止」")
@@ -1018,9 +1031,17 @@ class TransferRun:
                 raise RuntimeError("夹取任务正在运行中")
             if not self.planner.ready():
                 raise RuntimeError("正在等待 MoveIt 2 规划服务就绪")
-            if self.mouth_context is not None and not retract_mouth and not home_only:
-                raise RuntimeError("杯子当前正保持在嘴边，请先点击「安全缩回」放回杯子")
-            if pour_direction is not None:
+            prim_op = (primitive_spec or {}).get("op") if isinstance(primitive_spec, dict) else None
+            allows_while_holding = bool(
+                retract_mouth or home_only or prim_op in ("move_held_cup", "move_arm", "place_held_cup")
+            )
+            if self.mouth_context is not None and not allows_while_holding:
+                raise RuntimeError("机械臂当前正持杯悬停中，请先放下或缩回杯子")
+            if prim_op in ("move_held_cup", "place_held_cup") and self.mouth_context is None:
+                raise RuntimeError("当前未持杯，无法移动或放下手中的杯子")
+            if primitive_spec is not None:
+                pass
+            elif pour_direction is not None:
                 if pour_direction not in ("AB", "BA"):
                     raise RuntimeError(f"无效的倒水方向：{pour_direction}（仅支持 AB 或 BA）")
                 if self.execute:
@@ -1063,7 +1084,9 @@ class TransferRun:
             if home_only and self.mouth_context is not None:
                 retract_mouth = True
             self.stop.clear()
-            if retract_mouth:
+            if primitive_spec is not None:
+                self.stage = f"正在规划原子动作：{primitive_spec.get('label', primitive_spec.get('op', ''))}"
+            elif retract_mouth:
                 self.stage = "正在规划安全缩回与放回路径"
             elif locate_head:
                 self.stage = "正在移动至腕部头部观测位"
@@ -1073,23 +1096,26 @@ class TransferRun:
                 self.stage = "正在检查回正路径"
             self.message = ""
             self.error_reason = ""
-            if not retract_mouth:
+            if not retract_mouth and prim_op not in ("move_held_cup", "move_arm", "place_held_cup"):
                 self.node.sim.result = None
             self.sent_motion = False
             self.in_motion = False
             self.thread = threading.Thread(
                 target=self._run,
                 args=(positions, home_only, target_xy, relative_delta, task_label,
-                      serve_mouth_xyz, mouth_safety_dist_m, retract_mouth, locate_head, pour_direction),
+                      serve_mouth_xyz, mouth_safety_dist_m, retract_mouth, locate_head,
+                      pour_direction, primitive_spec),
                 daemon=True,
             )
             self.thread.start()
 
     def _run(self, positions, home_only, target_xy=None, relative_delta=None, task_label="",
              serve_mouth_xyz=None, mouth_safety_dist_m=DEFAULT_MOUTH_SAFETY_DIST_M, retract_mouth=False,
-             locate_head=False, pour_direction=None):
+             locate_head=False, pour_direction=None, primitive_spec=None):
         try:
-            if retract_mouth:
+            if primitive_spec is not None:
+                self._run_primitive(positions, primitive_spec)
+            elif retract_mouth:
                 if self.mouth_context is None:
                     if self.execute:
                         sim = CupTransfer(
@@ -1149,6 +1175,7 @@ class TransferRun:
                 self.locked_objects = None
                 self.locked_pair = None
                 self.in_motion = False
+                self.completed_seq += 1
 
     def _home_sim(self, positions):
         cur_sim = self.node.sim
@@ -1187,10 +1214,12 @@ class TransferRun:
         self.stage = "正在低速回正"
         self._arm_step(None, home, measured_start=actual, homing=True)
 
-    def _transfer(self, positions, *, target_xy=None, relative_delta=None, task_label=""):
+    def _transfer(self, positions, *, target_xy=None, relative_delta=None, task_label="",
+                  home_after=None, require_home_start=True):
         if self.execute:
             self._check_gripper_opening()
         need_tray = (target_xy is None and relative_delta is None)
+        do_home = self.auto_home_after_transfer if home_after is None else bool(home_after)
         pick, tray = (
             self._fresh_objects(require_tray=need_tray, target_xy=target_xy)
             if self.vision_topic else positions
@@ -1224,7 +1253,7 @@ class TransferRun:
         else:
             cur = self.node.sim
             raw_start = cur.data.qpos[cur.arm_qpos].copy()
-            if np.max(np.abs(raw_start - HOME)) > HOME_POSITION_TOLERANCE:
+            if require_home_start and np.max(np.abs(raw_start - HOME)) > HOME_POSITION_TOLERANCE:
                 self._home_sim(positions)
                 cur = self.node.sim
                 raw_start = cur.data.qpos[cur.arm_qpos].copy()
@@ -1250,20 +1279,41 @@ class TransferRun:
             return
         prefix = f"{task_label} · " if task_label else ""
         self.stage = f"{prefix}规划路径 ({effective_pitch:.0f}° {strategy})"
-        steps = self.planner.plan_from_pregrasp(
-            sim, start, None,
-            grasp_z_offset_m=self.grasp_z_offset_m,
-            place_z_offset_m=self.place_z_offset_m,
-            grasp_radial_offset_m=self.grasp_radial_offset_m,
-            place_center_xy=goal_xy,
-            radial_pitch_deg=effective_pitch,
-            from_home=True,
-            actual_opening=float(np.clip(opening, 0.0, 0.05)),
-            actual_start=actual_start,
-            auto_radial_compensation=False,
-            place_on_tray=place_on_tray,
-        )
-        if self.auto_home_after_transfer:
+        try:
+            steps = self.planner.plan_from_pregrasp(
+                sim, start, None,
+                grasp_z_offset_m=self.grasp_z_offset_m,
+                place_z_offset_m=self.place_z_offset_m,
+                grasp_radial_offset_m=self.grasp_radial_offset_m,
+                place_center_xy=goal_xy,
+                radial_pitch_deg=effective_pitch,
+                from_home=True,
+                actual_opening=float(np.clip(opening, 0.0, 0.05)),
+                actual_start=actual_start,
+                auto_radial_compensation=False,
+                place_on_tray=place_on_tray,
+            )
+        except Exception:
+            if require_home_start or np.max(np.abs(start - HOME)) <= HOME_POSITION_TOLERANCE:
+                raise
+            self._home_sim(positions)
+            cur = self.node.sim
+            start = self.planner.bounded_start(sim, cur.data.qpos[cur.arm_qpos].copy())
+            opening = float(np.clip(cur.data.qpos[cur.finger_qpos[0]], 0.0, 0.05))
+            steps = self.planner.plan_from_pregrasp(
+                sim, start, None,
+                grasp_z_offset_m=self.grasp_z_offset_m,
+                place_z_offset_m=self.place_z_offset_m,
+                grasp_radial_offset_m=self.grasp_radial_offset_m,
+                place_center_xy=goal_xy,
+                radial_pitch_deg=effective_pitch,
+                from_home=True,
+                actual_opening=opening,
+                actual_start=None,
+                auto_radial_compensation=False,
+                place_on_tray=place_on_tray,
+            )
+        if do_home:
             home_step = self.planner.plan_home(
                 sim, steps[-1].phase.path[-1], OPEN, cup_on_tray=place_on_tray, cup_xy=goal_xy,
             )
@@ -1304,7 +1354,7 @@ class TransferRun:
             if place_on_tray
             else f"杯子已平稳移至 ({settled_xy[0] * 100:.1f}, {settled_xy[1] * 100:.1f}) cm"
         )
-        suffix = f"并已自动回正，{place_desc}" if self.auto_home_after_transfer else f"，{place_desc}"
+        suffix = f"并已自动回正，{place_desc}" if do_home else f"（未回正，就绪等待下一步），{place_desc}"
         self.message = f"{prefix}{effective_pitch:.0f}° ({strategy}) 执行完毕{suffix}"
 
     def _reload_wrist_extrinsics(self):
@@ -1647,6 +1697,486 @@ class TransferRun:
             self.node.on_cup_relocated(settled_xy, tray_xy)
         suffix = "并已自动回正" if self.auto_home_after_transfer else ""
         self.message = f"已安全缩回并将杯子放回原位 ({settled_xy[0] * 100:.1f}, {settled_xy[1] * 100:.1f}) cm{suffix}"
+
+    def _resolve_cup_and_obstacle(self, positions, cup_id: str):
+        """Resolve (pick_xy, other_xy, is_dual) for cup_id in {'cup', 'A', 'B'}."""
+        cid = str(cup_id or "cup").strip().upper()
+        if cid in ("A", "B"):
+            if self.cup_pair_topic:
+                pair_now = self._fresh_pair(require_four_tags=bool(self.execute))
+                a_xy = tuple(float(v) for v in pair_now.cup_a)
+                b_xy = tuple(float(v) for v in pair_now.cup_b)
+            else:
+                a_xy = tuple(float(v) for v in positions[0])
+                b_xy = tuple(float(v) for v in positions[1])
+            return (a_xy, b_xy, True) if cid == "A" else (b_xy, a_xy, True)
+        if self.vision_topic:
+            pick_xy, tray_xy = self._fresh_objects(require_tray=False)
+            return pick_xy, tray_xy, False
+        return tuple(float(v) for v in positions[0]), tuple(float(v) for v in positions[1]), False
+
+    def _run_primitive(self, positions, spec: dict):
+        """Execute a unified atomic motion primitive in simulation or on hardware."""
+        op = str(spec.get("op", "")).strip()
+        if op == "pick_and_hold":
+            self._primitive_pick_and_hold(positions, spec)
+        elif op == "move_held_cup":
+            self._primitive_move_held_cup(spec)
+        elif op == "move_arm":
+            self._primitive_move_arm(positions, spec)
+        elif op == "place_held_cup":
+            self._primitive_place_held_cup(spec)
+        elif op == "pick_and_place_cup":
+            self._primitive_pick_and_place_cup(positions, spec)
+        else:
+            raise RuntimeError(f"不支持的原子动作: {op}")
+
+    def _primitive_pick_and_hold(self, positions, spec: dict):
+        cup_id = str(spec.get("cup", "cup")).strip()
+        pick_xy, other_xy, is_dual = self._resolve_cup_and_obstacle(positions, cup_id)
+        if spec.get("height_above_table_m") is not None:
+            height_m = float(spec["height_above_table_m"]) + GRASP_HEIGHT
+        else:
+            height_m = float(spec.get("height_m", 0.22))
+        if spec.get("target_xyz") is not None:
+            raw_x, raw_y, raw_z = spec["target_xyz"]
+        else:
+            raw_x = float(spec.get("x_m", pick_xy[0]))
+            raw_y = float(spec.get("y_m", pick_xy[1]))
+            raw_z = height_m
+        target_xyz = validate_air_xyz(raw_x, raw_y, raw_z)
+        sim = CupTransfer(
+            self.urdf, pick_xy, other_xy, local_plan=False, moveit_home=True,
+            allow_pick_on_tray=not is_dual, hold_at_end=True,
+            receiver_xy=other_xy if is_dual else None,
+        )
+        actual_start = None
+        if self.execute:
+            self._check_gripper_opening()
+            self._home(sim, check_tray=False, check_objects=False)
+            if is_dual and self.cup_pair_topic:
+                pair_now = self._fresh_pair(require_four_tags=True)
+                a_xy = tuple(float(v) for v in pair_now.cup_a)
+                b_xy = tuple(float(v) for v in pair_now.cup_b)
+                pick_xy, other_xy = (a_xy, b_xy) if cup_id.upper() == "A" else (b_xy, a_xy)
+                if spec.get("target_xyz") is None and "x_m" not in spec and "y_m" not in spec:
+                    target_xyz = validate_air_xyz(pick_xy[0], pick_xy[1], height_m)
+                sim = CupTransfer(
+                    self.urdf, pick_xy, other_xy, local_plan=False, moveit_home=True,
+                    allow_pick_on_tray=False, hold_at_end=True, receiver_xy=other_xy,
+                )
+            elif self.vision_topic and not is_dual:
+                pick_xy, other_xy = self._objects_after_home(require_tray=False)
+                if spec.get("target_xyz") is None and "x_m" not in spec and "y_m" not in spec:
+                    target_xyz = validate_air_xyz(pick_xy[0], pick_xy[1], height_m)
+                sim = CupTransfer(
+                    self.urdf, pick_xy, other_xy, local_plan=False, moveit_home=True,
+                    allow_pick_on_tray=True, hold_at_end=True,
+                )
+            actual, opening = self._live_joints()
+            if np.max(np.abs(actual - HOME)) > HOME_POSITION_TOLERANCE:
+                raise RuntimeError("真机六轴未保持在初始零位")
+            start = self.planner.bounded_start(sim, actual)
+            actual_start = actual
+        elif self.use_feedback:
+            start, opening = self._live_joints()
+        else:
+            cur = self.node.sim
+            raw_start = cur.data.qpos[cur.arm_qpos].copy()
+            start = self.planner.bounded_start(sim, raw_start)
+            opening = float(np.clip(cur.data.qpos[cur.finger_qpos[0]], 0.0, 0.05))
+
+        effective_pitch, _ = self._resolve_grasp_pitch(
+            pick_xy, other_xy, target=other_xy, pick_on_tray=sim.pick_on_tray, place_on_tray=False,
+        )
+        self.stage = f"原子动作：抓起杯子并悬停至 ({target_xyz[0]*100:.0f}, {target_xyz[1]*100:.0f}, {target_xyz[2]*100:.0f}) cm"
+        try:
+            steps, ctx = self.planner.plan_pick_and_hold(
+                sim, start, target_xyz,
+                grasp_z_offset_m=self.grasp_z_offset_m,
+                grasp_radial_offset_m=self.grasp_radial_offset_m,
+                radial_pitch_deg=effective_pitch,
+                actual_opening=float(np.clip(opening, 0.0, 0.05)),
+                actual_start=actual_start,
+                auto_radial_compensation=bool(self.execute),
+            )
+        except Exception:
+            if self.execute or np.max(np.abs(start - HOME)) <= HOME_POSITION_TOLERANCE:
+                raise
+            self._home_sim(positions)
+            cur = self.node.sim
+            start = self.planner.bounded_start(sim, cur.data.qpos[cur.arm_qpos].copy())
+            opening = float(np.clip(cur.data.qpos[cur.finger_qpos[0]], 0.0, 0.05))
+            steps, ctx = self.planner.plan_pick_and_hold(
+                sim, start, target_xyz,
+                grasp_z_offset_m=self.grasp_z_offset_m,
+                grasp_radial_offset_m=self.grasp_radial_offset_m,
+                radial_pitch_deg=effective_pitch,
+                actual_opening=opening,
+                actual_start=None,
+                auto_radial_compensation=False,
+            )
+        ctx["cup_id"] = cup_id
+        ctx["is_dual"] = is_dual
+        ctx["other_xy"] = other_xy
+
+        if self.execute:
+            self._sweep_table_check(pick_xy, other_xy, steps, receiver_xy=other_xy if is_dual else None)
+            if self.vision_topic and not is_dual:
+                self._check_objects_unchanged(pick_xy, other_xy, check_tray=False)
+            self._hardware_ready(idle=True)
+            for step in steps:
+                self._check_stop()
+                self._hardware_ready()
+                self.stage = f"空中悬停：{PHASE_LABELS.get(step.phase.name, step.phase.name)}"
+                if step.trajectory is None:
+                    if step.phase.name not in ("HoldInAir", "HoldAtMouth", "Settle"):
+                        self._gripper(step.phase.name)
+                else:
+                    self._arm_step(None, step)
+            self.mouth_context = ctx
+            self.message = f"杯子已举至空中 ({target_xyz[0]*100:.1f}, {target_xyz[1]*100:.1f}, {target_xyz[2]*100:.1f}) cm 并稳态保持"
+            return
+
+        sim.phases = tuple(step.phase for step in steps)
+        sim.reset()
+        max_ticks = math.ceil(sum(step.phase.seconds for step in steps) / DT) + 2 * len(steps)
+        for tick in range(max_ticks):
+            if tick % 25 == 0:
+                self._check_stop()
+            sim.step()
+            if sim.result or sim.holding_at_mouth:
+                break
+        if not sim.holding_at_mouth:
+            raise RuntimeError(sim.result or "空中举杯仿真预检未到达保持态")
+        sim.reset()
+        with self.lock:
+            self._check_stop()
+            self.node.sim = sim
+            self.node.geometry = self.node._scene_geometries()
+            self.node.active = True
+        while not sim.holding_at_mouth and not sim.result:
+            self._check_stop()
+            self.stage = f"空中举杯：{PHASE_LABELS.get(sim.phase, sim.phase)}"
+            time.sleep(0.02)
+        if not sim.holding_at_mouth:
+            raise RuntimeError(sim.result or "空中举杯未完成")
+        self.mouth_context = ctx
+        self.message = f"杯子已举至空中 ({target_xyz[0]*100:.1f}, {target_xyz[1]*100:.1f}, {target_xyz[2]*100:.1f}) cm 并稳态保持"
+
+    def _primitive_move_held_cup(self, spec: dict):
+        ctx = self.mouth_context
+        cur_xyz = tuple(float(v) for v in ctx.get("held_xyz", ctx["serve_mouth"]))
+        if spec.get("target_xyz") is not None:
+            raw_x, raw_y, raw_z = spec["target_xyz"]
+        else:
+            dx, dy, dz = spec.get("delta_xyz", (0.0, 0.0, 0.0))
+            raw_x = float(spec.get("x_m", cur_xyz[0] + float(dx)))
+            raw_y = float(spec.get("y_m", cur_xyz[1] + float(dy)))
+            if spec.get("height_above_table_m") is not None:
+                raw_z = float(spec["height_above_table_m"]) + GRASP_HEIGHT
+            else:
+                raw_z = float(spec.get("height_m", cur_xyz[2] + float(dz)))
+        target_xyz = validate_air_xyz(raw_x, raw_y, raw_z)
+        if self.execute:
+            actual, _ = self._live_joints()
+            return_xy = tuple(ctx["return_xy"])
+            tray_xy = tuple(ctx["tray_xy"])
+            sim_plan = CupTransfer(
+                self.urdf, return_xy, tray_xy, local_plan=False, moveit_home=True,
+                allow_pick_on_tray=not ctx.get("is_dual", False), hold_at_end=True,
+                receiver_xy=tuple(ctx["other_xy"]) if ctx.get("is_dual") else None,
+            )
+            start = self.planner.bounded_start(sim_plan, actual)
+            steps, new_ctx = self.planner.plan_move_held_cup(
+                sim_plan, start, ctx, target_xyz, grasp_radial_offset_m=self.grasp_radial_offset_m,
+            )
+            self._sweep_table_check(
+                return_xy, tray_xy, steps, receiver_xy=tuple(ctx["other_xy"]) if ctx.get("is_dual") else None,
+            )
+            for step in steps:
+                self._check_stop()
+                self._hardware_ready()
+                self.stage = f"空中移杯：{PHASE_LABELS.get(step.phase.name, step.phase.name)}"
+                if step.trajectory is not None:
+                    self._arm_step(None, step)
+            self.mouth_context = new_ctx
+            self.message = f"已将手中杯子移至空中 ({target_xyz[0]*100:.1f}, {target_xyz[1]*100:.1f}, {target_xyz[2]*100:.1f}) cm"
+            return
+
+        live_sim = self.node.sim
+        with self.lock:
+            raw_start = live_sim.data.qpos[live_sim.arm_qpos].copy()
+        start = self.planner.bounded_start(live_sim, raw_start)
+        steps, new_ctx = self.planner.plan_move_held_cup(
+            live_sim, start, ctx, target_xyz, grasp_radial_offset_m=self.grasp_radial_offset_m,
+        )
+        phases = [step.phase for step in steps]
+        with self.lock:
+            preview_res = live_sim.preview_continuation(phases, hold_at_end=True)
+        if not preview_res or not preview_res.startswith("Success:"):
+            raise RuntimeError(preview_res or "空中移杯碰撞预检未通过")
+        with self.lock:
+            self._check_stop()
+            live_sim.continue_phases(phases, hold_at_end=True)
+            self.node.active = True
+        while not live_sim.holding_at_mouth and not live_sim.result:
+            self._check_stop()
+            time.sleep(0.02)
+        if not live_sim.holding_at_mouth:
+            raise RuntimeError(live_sim.result or "空中移杯未完成")
+        self.mouth_context = new_ctx
+        self.message = f"已将手中杯子移至空中 ({target_xyz[0]*100:.1f}, {target_xyz[1]*100:.1f}, {target_xyz[2]*100:.1f}) cm"
+
+    def _primitive_move_arm(self, positions, spec: dict):
+        """Move the arm TCP directly from its live pose without requiring camera cup detection or touching gripper."""
+        if self.mouth_context is not None:
+            self._primitive_move_held_cup(spec)
+            return
+        delta_xyz = tuple(float(v) for v in spec.get("delta_xyz", (0.0, 0.0, 0.0)))
+        target_xyz_arg = spec.get("target_xyz")
+        height_m = (
+            float(spec["height_above_table_m"]) + GRASP_HEIGHT
+            if spec.get("height_above_table_m") is not None
+            else (float(spec["height_m"]) if spec.get("height_m") is not None else None)
+        )
+        if self.execute:
+            actual, opening = self._live_joints()
+            sim_plan = CupTransfer(
+                self.urdf, *positions, local_plan=False, moveit_home=True, table_only=True,
+            )
+            start = self.planner.bounded_start(sim_plan, actual)
+            steps, dst_xyz = self.planner.plan_move_arm_relative(
+                sim_plan,
+                start,
+                opening,
+                delta_xyz=delta_xyz,
+                target_xyz=target_xyz_arg,
+                height_m=height_m,
+            )
+            self._sweep_table_check(positions[0], positions[1], steps)
+            self._hardware_ready(idle=True)
+            for step in steps:
+                self._check_stop()
+                self._hardware_ready()
+                self.stage = f"移动机械臂：{PHASE_LABELS.get(step.phase.name, step.phase.name)}"
+                if step.trajectory is not None:
+                    self._arm_step(None, step)
+            self.message = f"机械臂已移至 ({dst_xyz[0]*100:.1f}, {dst_xyz[1]*100:.1f}, {dst_xyz[2]*100:.1f}) cm"
+            return
+
+        live_sim = self.node.sim
+        with self.lock:
+            raw_start = live_sim.data.qpos[live_sim.arm_qpos].copy()
+            opening = float(np.clip(live_sim.data.qpos[live_sim.finger_qpos[0]], 0.0, 0.05))
+        start = self.planner.bounded_start(live_sim, raw_start)
+        steps, dst_xyz = self.planner.plan_move_arm_relative(
+            live_sim,
+            start,
+            opening,
+            delta_xyz=delta_xyz,
+            target_xyz=target_xyz_arg,
+            height_m=height_m,
+        )
+        phases = [step.phase for step in steps]
+        with self.lock:
+            self._check_stop()
+            live_sim.continue_phases(phases, hold_at_end=bool(live_sim.holding_at_mouth))
+            self.node.active = True
+        while self.node.active and not live_sim.result:
+            self._check_stop()
+            time.sleep(0.02)
+            if live_sim.holding_at_mouth:
+                break
+        if live_sim.result and not live_sim.result.startswith("Success:"):
+            raise RuntimeError(live_sim.result)
+        self.message = f"机械臂已移至 ({dst_xyz[0]*100:.1f}, {dst_xyz[1]*100:.1f}, {dst_xyz[2]*100:.1f}) cm"
+
+    def _primitive_place_held_cup(self, spec: dict):
+        ctx = self.mouth_context
+        tray_xy = tuple(ctx["tray_xy"])
+        target_xy = spec.get("target_xy")
+        if spec.get("free_spot"):
+            occupied = [ctx["other_xy"]] if ctx.get("is_dual") and ctx.get("other_xy") is not None else []
+            dest_xy = find_free_table_spot(occupied)
+            place_on_tray = False
+        elif spec.get("below_current"):
+            cur_xyz = tuple(float(v) for v in ctx.get("held_xyz", ctx["serve_mouth"]))
+            dest_xy = clamp_table_xy(cur_xyz[0], cur_xyz[1])
+            if ctx.get("is_dual") and ctx.get("other_xy") is not None:
+                ox, oy = ctx["other_xy"]
+                if math.hypot(dest_xy[0] - ox, dest_xy[1] - oy) < 0.090:
+                    raise RuntimeError("当前正下方已有另一个杯子，无法原地放下")
+            place_on_tray = bool(
+                not ctx.get("is_dual", False) and point_inside_tray(dest_xy, tray_xy, margin=0.004)
+            )
+        elif target_xy is not None:
+            dest_xy = clamp_table_xy(float(target_xy[0]), float(target_xy[1]))
+            if spec.get("place_on_tray") is not None:
+                place_on_tray = bool(spec["place_on_tray"])
+            else:
+                place_on_tray = bool(not ctx.get("is_dual", False) and point_inside_tray(dest_xy, tray_xy, margin=0.004))
+            if not ctx.get("is_dual", False) and not place_on_tray and point_inside_tray(dest_xy, tray_xy, margin=0.004):
+                place_on_tray = True
+        elif spec.get("place_on_tray"):
+            dest_xy = tray_xy
+            place_on_tray = True
+        else:
+            dest_xy = tuple(ctx["return_xy"])
+            place_on_tray = bool(ctx["return_on_tray"])
+
+        do_home = bool(spec.get("home_after", False))
+        if self.execute:
+            actual, _ = self._live_joints()
+            sim_plan = CupTransfer(
+                self.urdf, dest_xy, tray_xy, local_plan=False, moveit_home=True,
+                target=dest_xy, place_on_tray=place_on_tray, allow_pick_on_tray=not ctx.get("is_dual", False),
+                receiver_xy=tuple(ctx["other_xy"]) if ctx.get("is_dual") else None,
+            )
+            start = self.planner.bounded_start(sim_plan, actual)
+            steps = self.planner.plan_place_held_cup(
+                sim_plan, start, ctx, target_xy=dest_xy, place_on_tray=place_on_tray,
+                place_z_offset_m=self.place_z_offset_m, grasp_radial_offset_m=self.grasp_radial_offset_m,
+            )
+            self._sweep_table_check(
+                dest_xy, tray_xy, steps, receiver_xy=tuple(ctx["other_xy"]) if ctx.get("is_dual") else None,
+            )
+            for step in steps:
+                self._check_stop()
+                self._hardware_ready()
+                if step.trajectory is None:
+                    self._gripper(step.phase.name)
+                else:
+                    self._arm_step(None, step)
+            if do_home:
+                sim_home = CupTransfer(
+                    self.urdf, dest_xy, tray_xy, local_plan=False, moveit_home=True,
+                    table_only=True, allow_pick_on_tray=True,
+                )
+                self._home(sim_home, cup_on_tray=place_on_tray, cup_xy=dest_xy)
+            self.mouth_context = None
+            suffix = "并回正" if do_home else "（已抬起撤离，未回正）"
+            self.message = f"已将手中杯子放至 ({dest_xy[0]*100:.1f}, {dest_xy[1]*100:.1f}) cm{suffix}"
+            return
+
+        live_sim = self.node.sim
+        with self.lock:
+            raw_start = live_sim.data.qpos[live_sim.arm_qpos].copy()
+        start = self.planner.bounded_start(live_sim, raw_start)
+        steps = self.planner.plan_place_held_cup(
+            live_sim, start, ctx, target_xy=dest_xy, place_on_tray=place_on_tray,
+            place_z_offset_m=self.place_z_offset_m, grasp_radial_offset_m=self.grasp_radial_offset_m,
+        )
+        if do_home:
+            home_step = self.planner.plan_home(
+                live_sim, steps[-1].phase.path[-1], OPEN, cup_on_tray=place_on_tray, cup_xy=dest_xy,
+            )
+            steps = [*steps, home_step]
+        phases = [step.phase for step in steps]
+        with self.lock:
+            preview_res = live_sim.preview_continuation(phases, target=dest_xy, place_on_tray=place_on_tray)
+        if not preview_res or not preview_res.startswith("Success:"):
+            raise RuntimeError(preview_res or "放下杯子碰撞预检未通过")
+        with self.lock:
+            self._check_stop()
+            live_sim.continue_phases(phases, target=dest_xy, place_on_tray=place_on_tray, hold_at_end=False)
+            self.mouth_context = None
+            self.node.active = True
+        while not live_sim.result:
+            self._check_stop()
+            time.sleep(0.02)
+        if not live_sim.result.startswith("Success:"):
+            raise RuntimeError(live_sim.result)
+        settled_xy = (
+            round(float(live_sim.data.body("cup").xpos[0]), 4),
+            round(float(live_sim.data.body("cup").xpos[1]), 4),
+        )
+        cid = str(ctx.get("cup_id", "cup")).upper()
+        if hasattr(self.node, "on_cup_relocated"):
+            if ctx.get("is_dual") and cid == "B":
+                self.node.on_cup_relocated(tuple(ctx["other_xy"]), settled_xy)
+            else:
+                self.node.on_cup_relocated(settled_xy, tray_xy)
+        self.message = f"已将手中杯子放至 ({settled_xy[0]*100:.1f}, {settled_xy[1]*100:.1f}) cm"
+
+    def _primitive_pick_and_place_cup(self, positions, spec: dict):
+        cup_id = str(spec.get("cup", "cup")).strip()
+        cid = cup_id.upper()
+        pick_xy, other_xy, is_dual = self._resolve_cup_and_obstacle(positions, cup_id)
+        if spec.get("free_spot"):
+            dest_xy = find_free_table_spot([pick_xy, other_xy])
+        elif spec.get("target_xy") is not None:
+            dest_xy = clamp_table_xy(float(spec["target_xy"][0]), float(spec["target_xy"][1]))
+        else:
+            raise RuntimeError("pick_and_place_cup 缺少 target_xy 或 free_spot")
+
+        do_home = bool(spec.get("home_after", False))
+        if not is_dual:
+            self._transfer(
+                positions,
+                target_xy=dest_xy if not spec.get("place_on_tray") else None,
+                task_label=f"搬运杯子至 ({dest_xy[0]*100:.0f}, {dest_xy[1]*100:.0f}) cm",
+                home_after=do_home,
+                require_home_start=False,
+            )
+            return
+
+        if math.hypot(dest_xy[0] - other_xy[0], dest_xy[1] - other_xy[1]) < 0.090:
+            raise RuntimeError("目标位置与另一个杯子过近，存在碰撞风险")
+        pitch_deg, _ = self._resolve_grasp_pitch(
+            pick_xy, other_xy, target=dest_xy, pick_on_tray=False, place_on_tray=False,
+        )
+        move = SimpleNamespace(
+            from_xy=pick_xy,
+            to_xy=dest_xy,
+            pitch_deg=pitch_deg,
+            reason=f"移至 ({dest_xy[0]*100:.0f}, {dest_xy[1]*100:.0f}) cm",
+        )
+        if self.execute:
+            self._check_gripper_opening()
+            sim_h = CupTransfer(
+                self.urdf, pick_xy, other_xy, target=dest_xy,
+                local_plan=False, moveit_home=True, place_on_tray=False, receiver_xy=other_xy,
+            )
+            self._home(sim_h, check_objects=False)
+            actual, opening = self._live_joints()
+            start = self.planner.bounded_start(sim_h, actual)
+            self._relocate_cup_for_pour_hardware(
+                move, other_xy, cid, start=start, opening=opening, actual_start=actual,
+                stage_prefix="原子搬运：",
+            )
+            self.message = f"已将 {cid} 杯搬运至 ({dest_xy[0]*100:.1f}, {dest_xy[1]*100:.1f}) cm"
+            return
+
+        try:
+            self._relocate_cup_for_pour_sim(
+                move, other_xy, cid, stage_prefix="原子搬运：",
+                home_after=do_home, require_home_start=False,
+            )
+        except RuntimeError as exc:
+            if pitch_deg <= SIDE_PUSH_MAX_PITCH_DEG and "PrePush" in str(exc):
+                fallback_move = SimpleNamespace(
+                    from_xy=pick_xy,
+                    to_xy=dest_xy,
+                    pitch_deg=50.0,
+                    reason=f"改用 50° 斜上避障抓取移至 ({dest_xy[0]*100:.0f}, {dest_xy[1]*100:.0f}) cm",
+                )
+                self._relocate_cup_for_pour_sim(
+                    fallback_move, other_xy, cid, stage_prefix="原子搬运（避障重试）：",
+                    home_after=do_home, require_home_start=False,
+                )
+            else:
+                raise
+        settled_xy = (
+            round(float(self.node.sim.data.body("cup").xpos[0]), 4),
+            round(float(self.node.sim.data.body("cup").xpos[1]), 4),
+        )
+        if hasattr(self.node, "on_cup_relocated"):
+            if cid == "A":
+                self.node.on_cup_relocated(settled_xy, other_xy)
+            else:
+                self.node.on_cup_relocated(other_xy, settled_xy)
+        self.message = f"已将 {cid} 杯搬运至 ({settled_xy[0]*100:.1f}, {settled_xy[1]*100:.1f}) cm"
 
     def _sweep_table_check(self, pick, tray, steps, *, receiver_xy=None):
         # Fast kinematic collision sweep against table in MuJoCo (~30 ms instead of 22 s dynamics freeze);
@@ -2038,38 +2568,61 @@ class TransferRun:
         suffix = f"并已自动回正，{place_desc}" if self.auto_home_after_transfer else f"，{place_desc}"
         self.message = f"{prefix}双相机精对中 + {effective_pitch:.0f}° ({strategy}) 执行完毕{suffix}"
 
-    def _relocate_cup_for_pour_sim(self, move, other_xy, cup_label, *, stage_prefix=""):
-        """Move one cup into the pouring zone in simulation while treating the other cup as an obstacle."""
+    def _relocate_cup_for_pour_sim(self, move, other_xy, cup_label, *, stage_prefix="",
+                                   home_after=True, require_home_start=True):
+        """Move one cup in simulation while treating the other cup as an obstacle."""
         sim = CupTransfer(
             self.urdf, move.from_xy, other_xy, target=move.to_xy, local_plan=False,
             moveit_home=True, place_on_tray=False, receiver_xy=other_xy,
         )
         cur = self.node.sim
         raw_start = cur.data.qpos[cur.arm_qpos].copy()
-        if np.max(np.abs(raw_start - HOME)) > HOME_POSITION_TOLERANCE:
+        if require_home_start and np.max(np.abs(raw_start - HOME)) > HOME_POSITION_TOLERANCE:
             self._home_sim((move.from_xy, other_xy))
             cur = self.node.sim
             raw_start = cur.data.qpos[cur.arm_qpos].copy()
         start = self.planner.bounded_start(sim, raw_start)
         opening = float(np.clip(cur.data.qpos[cur.finger_qpos[0]], 0.0, 0.05))
         self.stage = f"{stage_prefix}自动调整杯子 {cup_label}（{move.reason}，{move.pitch_deg:.0f}° 抓取）"
-        steps = self.planner.plan_from_pregrasp(
-            sim, start, None,
-            grasp_z_offset_m=self.grasp_z_offset_m,
-            place_z_offset_m=self.place_z_offset_m,
-            grasp_radial_offset_m=self.grasp_radial_offset_m,
-            place_center_xy=move.to_xy,
-            radial_pitch_deg=move.pitch_deg,
-            from_home=True,
-            actual_opening=opening,
-            auto_radial_compensation=False,
-            place_on_tray=False,
-            preview_pour=False,
-        )
-        home_step = self.planner.plan_home(
-            sim, steps[-1].phase.path[-1], OPEN, cup_on_tray=False, cup_xy=move.to_xy,
-        )
-        steps = [*steps, home_step]
+        try:
+            steps = self.planner.plan_from_pregrasp(
+                sim, start, None,
+                grasp_z_offset_m=self.grasp_z_offset_m,
+                place_z_offset_m=self.place_z_offset_m,
+                grasp_radial_offset_m=self.grasp_radial_offset_m,
+                place_center_xy=move.to_xy,
+                radial_pitch_deg=move.pitch_deg,
+                from_home=True,
+                actual_opening=opening,
+                auto_radial_compensation=False,
+                place_on_tray=False,
+                preview_pour=False,
+            )
+        except Exception:
+            if require_home_start or np.max(np.abs(start - HOME)) <= HOME_POSITION_TOLERANCE:
+                raise
+            self._home_sim((move.from_xy, other_xy))
+            cur = self.node.sim
+            start = self.planner.bounded_start(sim, cur.data.qpos[cur.arm_qpos].copy())
+            opening = float(np.clip(cur.data.qpos[cur.finger_qpos[0]], 0.0, 0.05))
+            steps = self.planner.plan_from_pregrasp(
+                sim, start, None,
+                grasp_z_offset_m=self.grasp_z_offset_m,
+                place_z_offset_m=self.place_z_offset_m,
+                grasp_radial_offset_m=self.grasp_radial_offset_m,
+                place_center_xy=move.to_xy,
+                radial_pitch_deg=move.pitch_deg,
+                from_home=True,
+                actual_opening=opening,
+                auto_radial_compensation=False,
+                place_on_tray=False,
+                preview_pour=False,
+            )
+        if home_after:
+            home_step = self.planner.plan_home(
+                sim, steps[-1].phase.path[-1], OPEN, cup_on_tray=False, cup_xy=move.to_xy,
+            )
+            steps = [*steps, home_step]
         sim.phases = tuple(step.phase for step in steps)
         sim.reset()
         self.stage = f"{stage_prefix}自动调整杯子 {cup_label}：MuJoCo 碰撞预检"
@@ -2860,8 +3413,10 @@ class TransferRun:
         return False
 
     def _gripper(self, name):
-        if name == "Settle":
+        if name in ("Settle", "HoldAtMouth", "HoldInAir"):
             return
+        if name not in ("Grasp", "Open", "Release"):
+            raise RuntimeError(f"Unknown gripper phase {name!r}; refusing to actuate physical gripper")
         motor = self._hardware_ready()
         # Allow extra travel for the physical pads and require settled motor load before lifting.
         grasping = name == "Grasp"

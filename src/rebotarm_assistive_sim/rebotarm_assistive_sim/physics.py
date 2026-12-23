@@ -427,7 +427,7 @@ class CupTransfer:
         self.hold_at_end = bool(hold_at_end)
         self.holding_at_mouth = False
 
-    def preview_continuation(self, phases, *, target=None, place_on_tray=None):
+    def preview_continuation(self, phases, *, target=None, place_on_tray=None, hold_at_end=False):
         """Dry-run continuation phases from the current live state without mutating self.data."""
         saved_qpos = self.data.qpos.copy()
         saved_qvel = self.data.qvel.copy()
@@ -442,12 +442,14 @@ class CupTransfer:
         saved_peak = self.peak_lift
         saved_grasped = self.ever_grasped
         try:
-            self.continue_phases(phases, target=target, place_on_tray=place_on_tray, hold_at_end=False)
+            self.continue_phases(phases, target=target, place_on_tray=place_on_tray, hold_at_end=hold_at_end)
             max_ticks = math.ceil(sum(p.seconds for p in self.phases) / DT) + 2 * len(self.phases)
             for _ in range(max_ticks):
                 self.step()
                 if self.result:
                     break
+                if hold_at_end and self.holding_at_mouth:
+                    return "Success: cup held upright in air"
             return self.result
         finally:
             self.data.qpos[:] = saved_qpos
@@ -549,8 +551,8 @@ class CupTransfer:
         elif phase.name == "Lift" and (not self.ever_grasped or cup_pose.xpos[2] < 0.08):
             self.result = "Failed: cup did not lift with the gripper"
         elif self.phase_index == len(self.phases) - 1:
-            if self.table_only:
-                self.result = "Success: arm returned to home"
+            if self.table_only or phase.name == "MoveArm":
+                self.result = "Success: arm moved to target" if phase.name == "MoveArm" else "Success: arm returned to home"
                 return
             upright = cup_pose.xmat.reshape(3, 3)[2, 2] > 0.98
             if self.hold_at_end:

@@ -404,6 +404,45 @@ public:
     pour_outer->addWidget(pour_hint);
     pour_box_->hide();
 
+    llm_box_ = new QGroupBox(QString::fromUtf8("本地大模型自然语言控制（Ollama）"), this);
+    auto *llm_outer = new QVBoxLayout(llm_box_);
+    llm_outer->setContentsMargins(6, 4, 6, 4);
+    llm_outer->setSpacing(4);
+    auto *llm_row = new QHBoxLayout;
+    llm_row->setContentsMargins(0, 0, 0, 0);
+    llm_row->setSpacing(4);
+    llm_input_ = new QLineEdit(llm_box_);
+    llm_input_->setMinimumHeight(30);
+    llm_input_->setPlaceholderText(QString::fromUtf8("输入自然语言指令，回车发送（如：交换两杯位置 / 举高10cm）"));
+    llm_input_->setClearButtonEnabled(true);
+    llm_send_ = new QPushButton(QString::fromUtf8("发送"));
+    llm_send_->setMinimumHeight(30);
+    llm_send_->setFixedWidth(50);
+    llm_send_->setStyleSheet(colored_btn_style("#1565c0"));
+    llm_send_->setEnabled(false);
+    llm_voice_ = new QPushButton(QString::fromUtf8("🎤 语音"));
+    llm_voice_->setMinimumHeight(30);
+    llm_voice_->setFixedWidth(68);
+    llm_voice_->setStyleSheet(colored_btn_style("#6a1b9a"));
+    llm_voice_->setToolTip(QString::fromUtf8("复用本地 Whisper 离线语音识别，说完自动输入大模型执行"));
+    llm_voice_->setEnabled(false);
+    llm_row->addWidget(llm_input_, 1);
+    llm_row->addWidget(llm_send_);
+    llm_row->addWidget(llm_voice_);
+    llm_outer->addLayout(llm_row);
+    llm_cancel_ = new QPushButton(QString::fromUtf8("中止执行"));
+    llm_cancel_->setMinimumHeight(28);
+    llm_cancel_->setStyleSheet(colored_btn_style("#c62828"));
+    llm_cancel_->setEnabled(false);
+    llm_cancel_->hide();
+    llm_outer->addWidget(llm_cancel_);
+    llm_status_label_ = new QLabel(QString::fromUtf8("大模型状态：等待本地 LLM 节点就绪…"));
+    llm_status_label_->setWordWrap(true);
+    llm_status_label_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    llm_status_label_->setStyleSheet("color:#1565c0;font-weight:bold;font-size:11px;");
+    llm_outer->addWidget(llm_status_label_);
+    llm_box_->hide();
+
     voice_box_ = new QGroupBox(QString::fromUtf8("英文语音控制（端侧 Whisper）"), this);
     auto *voice_outer = new QVBoxLayout(voice_box_);
     voice_outer->setContentsMargins(6, 4, 6, 4);
@@ -512,6 +551,7 @@ public:
     scan_box_->hide();
 
     layout->addWidget(mode_controls_);
+    layout->addWidget(llm_box_);
     layout->addWidget(voice_box_);
     layout->addWidget(vision_box_);
     layout->addWidget(scan_box_);
@@ -672,6 +712,14 @@ public:
     });
     connect(pour_ab_, &QPushButton::clicked, this, [this]() { start_pour(pour_ab_client_); });
     connect(pour_ba_, &QPushButton::clicked, this, [this]() { start_pour(pour_ba_client_); });
+    connect(llm_send_, &QPushButton::clicked, this, [this]() { send_llm_prompt(); });
+    connect(llm_input_, &QLineEdit::returnPressed, this, [this]() { send_llm_prompt(); });
+    connect(llm_voice_, &QPushButton::clicked, this, [this]() {
+      if (!pending_) send(voice_listen_llm_client_);
+    });
+    connect(llm_cancel_, &QPushButton::clicked, this, [this]() {
+      if (!pending_) send(llm_cancel_client_);
+    });
     connect(voice_listen_, &QPushButton::clicked, this, [this]() {
       if (!pending_) send(voice_listen_client_);
     });
@@ -782,6 +830,19 @@ public:
       pour_radial_spin_->setEnabled(editable && !holding_at_mouth_);
       pour_ab_->setEnabled(can_table_task && pour_ab_client_ && pour_ab_client_->service_is_ready());
       pour_ba_->setEnabled(can_table_task && pour_ba_client_ && pour_ba_client_->service_is_ready());
+      const bool llm_cancel_ready = llm_cancel_client_ && llm_cancel_client_->service_is_ready();
+      const bool voice_llm_ready = voice_listen_llm_client_ && voice_listen_llm_client_->service_is_ready();
+      const bool llm_node_ready = llm_state_seen_ || llm_cancel_ready;
+      if (stop_only_) llm_box_->setVisible(llm_node_ready);
+      const bool can_send_llm = llm_node_ready && llm_ready_ && llm_prompt_pub_ != nullptr;
+      llm_input_->setEnabled(llm_node_ready);
+      llm_send_->setEnabled(can_send_llm && !llm_input_->text().trimmed().isEmpty());
+      llm_voice_->setVisible(voice_llm_ready);
+      llm_voice_->setEnabled(!pending_ && llm_ready_ && voice_model_ready_ && !voice_continuous_ && voice_llm_ready);
+      llm_voice_->setText(voice_llm_listening_ ? QString::fromUtf8("聆听中…") : QString::fromUtf8("🎤 语音"));
+      set_button_base_style(llm_voice_, colored_btn_style(voice_llm_listening_ ? "#c62828" : "#6a1b9a"));
+      llm_cancel_->setVisible(llm_busy_);
+      llm_cancel_->setEnabled(!pending_ && llm_busy_ && llm_cancel_ready);
       const bool voice_listen_ready = voice_listen_client_ && voice_listen_client_->service_is_ready();
       const bool voice_cont_ready = voice_cont_client_ && voice_cont_client_->service_is_ready();
       if (stop_only_) voice_box_->setVisible(voice_listen_ready || voice_cont_ready);
@@ -877,6 +938,7 @@ public:
       namespace_label_->hide();
       namespace_->hide();
       home_->hide();
+      llm_box_->hide();
       voice_box_->hide();
       vision_box_->hide();
       scan_box_->show();
@@ -1832,12 +1894,83 @@ private:
     }
   }
 
+  void send_llm_prompt() {
+    if (!llm_prompt_pub_ || !llm_ready_) return;
+    const QString text = llm_input_->text().trimmed();
+    if (text.isEmpty()) return;
+    QJsonObject payload;
+    payload.insert("prompt", text);
+    payload.insert("auto_confirm", true);
+    std_msgs::msg::String msg;
+    msg.data = QJsonDocument(payload).toJson(QJsonDocument::Compact).toStdString();
+    llm_prompt_pub_->publish(msg);
+    llm_input_->clear();
+    llm_status_label_->setStyleSheet("color:#1565c0;font-weight:bold;font-size:11px;");
+    llm_status_label_->setText(QString::fromUtf8("正在规划并执行：「%1」…").arg(text));
+  }
+
+  void handle_llm_json(const std::string &payload) {
+    const auto doc = QJsonDocument::fromJson(QByteArray::fromStdString(payload));
+    if (!doc.isObject()) return;
+    const auto obj = doc.object();
+    llm_state_seen_ = true;
+    llm_ready_ = obj.value("ready").toBool();
+    llm_busy_ = obj.value("busy").toBool();
+    const QString model = obj.value("model").toString();
+    const QString status_msg = obj.value("status_message").toString();
+    const QString last_prompt = obj.value("last_prompt").toString();
+    const QString last_reply = obj.value("last_reply").toString();
+    const double latency_ms = obj.value("last_latency_ms").toDouble(0.0);
+    const auto exec_arr = obj.value("last_execution").toArray();
+
+    QStringList lines;
+    if (!model.isEmpty()) {
+      QString header = QString::fromUtf8("模型：%1").arg(model);
+      if (latency_ms > 0.0) {
+        header += QString::fromUtf8("（%1 ms）").arg(static_cast<int>(std::round(latency_ms)));
+      }
+      lines.append(header);
+    }
+    if (!status_msg.isEmpty()) {
+      lines.append(status_msg);
+    }
+    if (!exec_arr.isEmpty()) {
+      for (int i = 0; i < exec_arr.size(); ++i) {
+        const auto item = exec_arr.at(i).toObject();
+        const bool ok = item.value("ok").toBool();
+        lines.append(QString::fromUtf8("  %1 %2：%3")
+          .arg(ok ? QString::fromUtf8("✓") : QString::fromUtf8("✗"))
+          .arg(item.value("label_zh").toString())
+          .arg(item.value("message").toString()));
+      }
+    } else if (!last_reply.isEmpty() && last_reply != status_msg) {
+      lines.append(QString::fromUtf8("回复：%1").arg(last_reply));
+    }
+    if (!last_prompt.isEmpty() && exec_arr.isEmpty() && lines.size() <= 2) {
+      lines.append(QString::fromUtf8("指令：「%1」").arg(last_prompt));
+    }
+
+    if (!llm_ready_) {
+      llm_status_label_->setStyleSheet("color:#b71c1c;font-weight:bold;font-size:11px;");
+    } else if (llm_busy_) {
+      llm_status_label_->setStyleSheet("color:#6a1b9a;font-weight:bold;font-size:11px;");
+    } else {
+      llm_status_label_->setStyleSheet("color:#1565c0;font-weight:bold;font-size:11px;");
+    }
+    llm_status_label_->setText(lines.join("\n"));
+  }
+
   void handle_voice_json(const std::string &payload) {
     const auto doc = QJsonDocument::fromJson(QByteArray::fromStdString(payload));
     if (!doc.isObject()) return;
     const auto obj = doc.object();
     voice_model_ready_ = obj.value("model_ready").toBool();
     voice_continuous_ = obj.value("continuous").toBool();
+    voice_llm_listening_ = obj.value("llm_listening").toBool();
+    const bool route_to_llm = obj.value("route_to_llm").toBool();
+    if (route_to_llm) {
+      voice_box_->setTitle(QString::fromUtf8("离线语音控制（Whisper → 本地大模型）"));
+    }
     const QString mode = obj.value("mode").toString();
     const QString transcript = obj.value("last_transcript").toString();
     const QString action = obj.value("last_action").toString();
@@ -1848,7 +1981,7 @@ private:
       if (!action.isEmpty()) line += QString::fromUtf8(" → %1").arg(action);
       if (!res.isEmpty()) line += QString::fromUtf8("\n%1").arg(res);
     }
-    if (mode == "listening") {
+    if (mode == "listening" || mode == "listening_llm") {
       voice_status_label_->setStyleSheet("color:#c62828;font-weight:bold;font-size:11px;");
     } else if (voice_continuous_) {
       voice_status_label_->setStyleSheet("color:#2e7d32;font-weight:bold;font-size:11px;");
@@ -1951,6 +2084,10 @@ private:
       holding_at_mouth_ = false;
       voice_model_ready_ = false;
       voice_continuous_ = false;
+      voice_llm_listening_ = false;
+      llm_state_seen_ = false;
+      llm_ready_ = false;
+      llm_busy_ = false;
       vision_gesture_on_ = false;
       vision_face_on_ = false;
       local_error_ = false;
@@ -2237,7 +2374,13 @@ private:
       auto pour_ab_client = stop_only_ ? node_->create_client<Trigger>(prefix + "/pour_ab") : nullptr;
       auto pour_ba_client = stop_only_ ? node_->create_client<Trigger>(prefix + "/pour_ba") : nullptr;
       auto voice_listen_client = stop_only_ ? node_->create_client<Trigger>(prefix + "/voice/listen") : nullptr;
+      auto voice_listen_llm_client = stop_only_ ? node_->create_client<Trigger>(prefix + "/voice/listen_llm") : nullptr;
       auto voice_cont_client = stop_only_ ? node_->create_client<Trigger>(prefix + "/voice/toggle_continuous") : nullptr;
+      auto llm_cancel_client = stop_only_ ? node_->create_client<Trigger>(prefix + "/llm/cancel") : nullptr;
+      auto llm_prompt_pub = stop_only_ ? node_->create_publisher<std_msgs::msg::String>(prefix + "/llm/prompt", 10) : nullptr;
+      auto llm_sub = stop_only_ ? node_->create_subscription<std_msgs::msg::String>(
+        prefix + "/llm/state", rclcpp::QoS(1).reliable().transient_local(),
+        [this](std_msgs::msg::String::ConstSharedPtr msg) { handle_llm_json(msg->data); }) : nullptr;
       auto vision_gesture_client = stop_only_ ? node_->create_client<Trigger>(prefix + "/vision/toggle_gesture") : nullptr;
       auto vision_face_client = stop_only_ ? node_->create_client<Trigger>(prefix + "/vision/toggle_face") : nullptr;
       auto set_params_client = stop_only_ ? node_->create_client<SetParameters>(prefix + "/physics/set_parameters") : nullptr;
@@ -2296,7 +2439,11 @@ private:
       pour_ab_client_ = pour_ab_client;
       pour_ba_client_ = pour_ba_client;
       voice_listen_client_ = voice_listen_client;
+      voice_listen_llm_client_ = voice_listen_llm_client;
       voice_cont_client_ = voice_cont_client;
+      llm_cancel_client_ = llm_cancel_client;
+      llm_prompt_pub_ = llm_prompt_pub;
+      llm_sub_ = llm_sub;
       vision_gesture_client_ = vision_gesture_client;
       vision_face_client_ = vision_face_client;
       set_params_client_ = set_params_client;
@@ -2317,6 +2464,10 @@ private:
       holding_at_mouth_ = false;
       voice_model_ready_ = false;
       voice_continuous_ = false;
+      voice_llm_listening_ = false;
+      llm_state_seen_ = false;
+      llm_ready_ = false;
+      llm_busy_ = false;
       vision_gesture_on_ = false;
       vision_face_on_ = false;
       params_synced_ = false;
@@ -2374,22 +2525,23 @@ private:
     pending_id_ = request.request_id;
   }
   QString bound_namespace_;
-  QLineEdit *namespace_;
+  QLineEdit *namespace_, *llm_input_;
   QPushButton *stop_, *home_, *release_, *run_, *return_, *enable_, *disable_, *connect_hw_, *switch_sim_, *reset_scene_, *random_scene_;
   QPushButton *move_fwd_, *move_bwd_, *move_left_, *move_right_, *move_target_;
   QPushButton *serve_mouth_, *retract_mouth_, *locate_head_, *voice_listen_, *voice_cont_, *vision_gesture_, *vision_face_;
+  QPushButton *llm_send_, *llm_voice_, *llm_cancel_;
   QPushButton *pour_ab_, *pour_ba_;
   QCheckBox *auto_locate_head_;
   QPushButton *scan_toggle_, *scan_slower_, *scan_faster_;
   QWidget *power_controls_, *scan_items_widget_;
-  QGroupBox *grasp_box_, *mode_controls_, *scene_box_, *move_box_, *mouth_box_, *pour_box_, *voice_box_, *vision_box_, *scan_box_;
+  QGroupBox *grasp_box_, *mode_controls_, *scene_box_, *move_box_, *mouth_box_, *pour_box_, *llm_box_, *voice_box_, *vision_box_, *scan_box_;
   QComboBox *pitch_mode_, *hw_camera_mode_;
   QDoubleSpinBox *pitch_spin_, *grasp_radial_spin_, *grasp_z_spin_, *place_z_spin_, *grasp_close_spin_, *speed_spin_;
   QDoubleSpinBox *cup_x_spin_, *cup_y_spin_, *tray_x_spin_, *tray_y_spin_;
   QDoubleSpinBox *move_step_spin_, *target_x_spin_, *target_y_spin_;
   QDoubleSpinBox *mouth_x_spin_, *mouth_y_spin_, *mouth_z_spin_, *mouth_dist_spin_;
   QDoubleSpinBox *pour_tilt_spin_, *pour_radial_spin_;
-  QLabel *recommended_label_, *strategy_hint_, *error_box_, *voice_status_label_, *vision_status_label_, *head_track_status_, *pour_status_label_;
+  QLabel *recommended_label_, *strategy_hint_, *error_box_, *llm_status_label_, *voice_status_label_, *vision_status_label_, *head_track_status_, *pour_status_label_;
   QLabel *scan_interval_label_, *scan_banner_;
   std::vector<QLabel *> scan_tiles_;
   QLabel *title_, *namespace_label_, *hint_, *state_, *result_;
@@ -2399,12 +2551,14 @@ private:
   Client::SharedPtr stop_client_, home_client_, release_client_, run_client_, return_client_, pending_client_;
   Client::SharedPtr enable_client_, disable_client_, connect_hw_dual_client_, connect_hw_overhead_client_, switch_sim_client_, random_scene_client_;
   Client::SharedPtr move_fwd_client_, move_bwd_client_, move_left_client_, move_right_client_, move_target_client_;
-  Client::SharedPtr serve_mouth_client_, retract_mouth_client_, locate_head_client_, voice_listen_client_, voice_cont_client_;
+  Client::SharedPtr serve_mouth_client_, retract_mouth_client_, locate_head_client_, voice_listen_client_, voice_listen_llm_client_, voice_cont_client_;
+  Client::SharedPtr llm_cancel_client_;
   Client::SharedPtr pour_ab_client_, pour_ba_client_;
   Client::SharedPtr vision_gesture_client_, vision_face_client_;
   ParamClient::SharedPtr set_params_client_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr llm_prompt_pub_;
   rclcpp::Subscription<rebotarm_msgs::msg::ArmStatus>::SharedPtr subscription_;
-  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr status_sub_, mode_state_sub_, voice_sub_, vision_sub_;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr status_sub_, mode_state_sub_, llm_sub_, voice_sub_, vision_sub_;
   bool pending_ = false;
   bool releasable_ = false;
   bool idle_ = false;
@@ -2413,6 +2567,10 @@ private:
   bool holding_at_mouth_ = false;
   bool voice_model_ready_ = false;
   bool voice_continuous_ = false;
+  bool voice_llm_listening_ = false;
+  bool llm_state_seen_ = false;
+  bool llm_ready_ = false;
+  bool llm_busy_ = false;
   bool vision_gesture_on_ = false;
   bool vision_face_on_ = false;
   bool scan_enabled_ = false;
