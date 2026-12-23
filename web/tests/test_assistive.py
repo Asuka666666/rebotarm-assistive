@@ -86,6 +86,22 @@ class AssistiveApiTests(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertTrue(data['success'])
 
+    def test_automatic_studio_hardware_release_prevents_conflict(self):
+        class FakeManagedBridge:
+            def __init__(self):
+                self.released = 0
+
+            def state(self):
+                return {'runtime': {'kind': 'hardware', 'status': 'running'}}
+
+            def release_hardware(self):
+                self.released += 1
+
+        fake_bridge = FakeManagedBridge()
+        session = server.AssistiveSession(fake_bridge, ('http://127.0.0.1:8088',))
+        session._release_studio_hardware()
+        self.assertEqual(fake_bridge.released, 1)
+
 
 if __name__ == '__main__':
     unittest.main()

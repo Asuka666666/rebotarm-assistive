@@ -142,6 +142,58 @@ class AssistiveSession:
         except Exception:
             return False
 
+    def _release_studio_hardware(self):
+        release = getattr(self.bridge, 'release_hardware', None)
+        if callable(release):
+            self._append_log('[工作台] 正在自动释放基础工作台占用的真机连接…')
+            release()
+        elif self._studio_hardware_active():
+            raise ValueError('工作台「真机连接」正在占用机械臂，请先断开后再启动辅助系统真机模式。')
+
+    def owned_hardware_pids(self) -> set[int]:
+        pids: set[int] = set()
+        pid_file = Path(f'/tmp/rebotarm_driver_domain_{ASSISTIVE_DOMAIN_ID}.pid')
+        if pid_file.is_file():
+            try:
+                drv_pid = int(pid_file.read_text(encoding='utf-8').strip())
+                pids.add(drv_pid)
+                out = subprocess.run(
+                    ['pgrep', '-P', str(drv_pid)], capture_output=True, text=True, timeout=1.0
+                ).stdout
+                for line in out.splitlines():
+                    if line.strip().isdigit():
+                        pids.add(int(line.strip()))
+            except Exception:
+                pass
+        return pids
+
+    def release_hardware(self):
+        with self.lock:
+            status = self.status
+            mode_target = (self.mode_state or {}).get('target') or self.target
+            hw_active = bool(
+                (self.cup_status and self.cup_status.get('hardware_mode'))
+                or (self.arm_status and self.arm_status.get('mode') == 'hardware')
+                or mode_target == 'real'
+            )
+        if status == 'starting' and hw_active:
+            self.close()
+            return
+        if status == 'running' and hw_active:
+            try:
+                self._send_bridge_request({'op': 'action', 'action': 'switch_simulation'}, timeout=20.0)
+            except Exception:
+                self.close()
+                return
+            deadline = time.monotonic() + 12.0
+            while time.monotonic() < deadline:
+                if not self.owned_hardware_pids():
+                    with self.lock:
+                        self.target = 'sim'
+                    return
+                time.sleep(0.2)
+            self.close()
+
     def _reset_telemetry_locked(self):
         self.cup_status = None
         self.arm_status = None
@@ -206,8 +258,8 @@ class AssistiveSession:
             raise ValueError('启动目标仅支持 sim（纯仿真）或 real（真机优先）。')
         if vision_mode not in ('dual', 'overhead'):
             raise ValueError('视觉模式仅支持 dual（双相机）或 overhead（纯顶视）。')
-        if target == 'real' and self._studio_hardware_active():
-            raise ValueError('工作台「真机连接」正在占用机械臂，请先断开后再启动辅助系统真机模式。')
+        if target == 'real':
+            self._release_studio_hardware()
         with self.lock:
             if not self.project_root or not (self.project_root / 'install/setup.bash').is_file():
                 raise ValueError('未找到已构建的辅助抓杯项目工作空间（/home/syh/project）。')
@@ -360,8 +412,8 @@ class AssistiveSession:
     def trigger_action(self, action: str) -> dict:
         if action not in ALLOWED_ACTIONS:
             raise ValueError(f'不支持的操作：{action}')
-        if action in HARDWARE_ACTIONS and self._studio_hardware_active():
-            raise ValueError('工作台「真机连接」正在占用机械臂，请先断开后再切换辅助系统真机模式。')
+        if action in HARDWARE_ACTIONS:
+            self._release_studio_hardware()
         timeout = 30.0 if action in HARDWARE_ACTIONS or action == 'switch_simulation' else 15.0
         return self._send_bridge_request({'op': 'action', 'action': action}, timeout=timeout)
 

@@ -1027,6 +1027,22 @@ class ManagedStudio(ManagedSimulation):
         self.prepare_switch() if self.target=='hardware' else None
         return self.hardware_state()
 
+    def release_hardware(self):
+        worker=self.switch_worker
+        if worker and worker.is_alive():
+            worker.join(timeout=25)
+        hw_status=self.hardware.runtime()['status']
+        if self.target=='hardware' or hw_status in ('starting','running','stopping'):
+            try:
+                self.prepare_switch()
+            except Exception:
+                pass
+            self.hardware.close()
+            with self.lock:
+                if not self.closing and self.target=='hardware':
+                    self.target='fake'
+                    self.switch_error=''
+
     def close(self):
         with self.lock:self.closing=True
         if self.switch_worker:self.switch_worker.join(timeout=25)
@@ -1114,7 +1130,14 @@ class Handler(SimpleHTTPRequestHandler):
         if path == '/api/state':
             return self._json({**self.server.bridge.state(), 'rviz': self.server.rviz.state(), 'interaction': self.server.features.state()})
         if path == '/api/hardware':
-            return self._json(self.server.bridge.hardware_state() if isinstance(self.server.bridge,ManagedStudio) else {'available':False,'message':'当前服务未启用本机连接管理。'})
+            if not isinstance(self.server.bridge,ManagedStudio):
+                return self._json({'available':False,'message':'当前服务未启用本机连接管理。'})
+            hw_state = self.server.bridge.hardware_state()
+            owned = self.server.assistive.owned_hardware_pids()
+            if owned and isinstance(hw_state.get('devices'), list):
+                for dev in hw_state['devices']:
+                    dev['owners'] = [pid for pid in dev.get('owners', []) if pid not in owned]
+            return self._json(hw_state)
         if path == '/api/features':
             return self._json(self.server.features.state())
         if path in {'/api/assistive', '/api/assistive/rviz-session'}:
@@ -1188,13 +1211,10 @@ class Handler(SimpleHTTPRequestHandler):
             if path.startswith('/api/hardware/'):
                 if not isinstance(self.server.bridge,ManagedStudio):
                     raise BridgeError('当前服务未启用本机连接管理。',409)
-                if path.endswith('/connect'):
-                    assistive = self.server.assistive.state()
-                    assistive_target = (assistive.get('mode_state') or {}).get('target') or assistive.get('target')
-                    if assistive.get('status') in ('starting', 'running') and assistive_target == 'real':
-                        raise BridgeError('辅助抓杯系统正在占用真机，请先在「辅助抓杯」页切回仿真或停止后再连接。', 409)
                 if not isinstance(payload,dict) or set(payload)-({'device'} if path.endswith('/connect') else set()) or not isinstance(payload.get('device',''),str):
                     raise BridgeError('真机连接只接受列表中的串口设备，不接受其他启动参数。')
+                if path.endswith('/connect'):
+                    self.server.assistive.release_hardware()
                 result=(self.server.bridge.connect_hardware(payload.get('device','')) if path.endswith('/connect') else self.server.bridge.disconnect_hardware() if path.endswith('/disconnect') else self.server.bridge.switch_simulation())
                 return self._json({'success':True,**result})
             if path.startswith('/api/features/'):
