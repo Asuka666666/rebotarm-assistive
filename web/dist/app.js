@@ -17,6 +17,7 @@ const escapeHtml=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>'
 let jointStream=null,viewerLoading=null;
 let visualMode=new URLSearchParams(location.search).get('view')==='browser'?'browser':'rviz',rvizBase='',rvizPollTimer=null,rvizPollGeneration=0,rvizFrameKey='',rvizConnected=false,lastPosePaint=0;
 let logs=[],viewer,manifest,model='dm',current={},target={},gripper=45,animation=null,live=null,pollTimer=null,interactions=null,hardwarePage=null,featureState=null,pollGeneration=0,loadingModel=false;
+let managedRuntime=null,runtimeTimer=null,connectingManaged=false,wantManagedLive=true;
 const rad=n=>n*Math.PI/180,deg=n=>n*180/Math.PI,clamp=(n,a,b)=>Math.min(b,Math.max(a,n));
 const homePose=()=>[0,-1.25,-1.0,0,.35,0];
 let manualAcceptedSequence=0,manualReport='',manualRequests=0,actionReport='',actionRequesting=false;
@@ -179,7 +180,6 @@ async function sendCommand(command,args={}){
  if(!live)throw Error('未连接 ROS 2');const active=live;const acceptedOnly=['move_joint','run_action','stop_action'].includes(command);if(commandBusy&&!['safety_stop','stop_action'].includes(command))throw Error('上一条命令尚未完成');const isStop=['safety_stop','stop_action'].includes(command);if(!isStop&&!acceptedOnly){commandBusy=true;if(active.state)updateLiveState(active.state)}
  try{log(`ROS 请求：${command}`);const result=await fetchJson(`${active.base}/api/command`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({command,...args})});if(live!==active)return result;if(!acceptedOnly)targetDirty=false;log(`${command}：${result.message||'完成'}`,'success');return result}catch(error){log(`${command} 失败：${error.message}`,'error');throw error}finally{if(!isStop&&!acceptedOnly)commandBusy=false;if(live===active&&active.state)updateLiveState(active.state)}
 }
-let managedRuntime=null,runtimeTimer=null,connectingManaged=false,wantManagedLive=true;
 drawIcons();renderLogs();
 initializeLocalRuntime();
 addEventListener('pagehide',()=>{stopJointStream();interactions?.close();hardwarePage?.close();clearTimeout(pollTimer);clearTimeout(runtimeTimer);clearTimeout(rvizPollTimer);releaseScheduler.cancel();viewer?.destroy()});
@@ -203,7 +203,10 @@ function renderRuntime(runtime){
  $('runtime-action').hidden=false;$('runtime-action').disabled=!!switching||['starting','stopping'].includes(runtime.status);$('runtime-action').textContent=hardware?(runtime.status==='running'?'停止并断开真机':'查看真机连接'):runtime.status==='running'?'停止仿真':runtime.status==='error'?'重试启动':'启动仿真';
  $('runtime-preview').hidden=hardware||!!switching||runtime.status!=='running';$('runtime-preview').textContent=live?'仅看网页演示':'返回仿真实时反馈';
  if(location.hash==='#assistive')return;
+ $('connect-button').disabled=false;
  $('connect-button').innerHTML=`<i data-icon="plug"></i>${hardware&&runtime.status==='running'?'真机已连接':'连接真机'}`;drawIcons($('connect-button'));
+ if(live)$('mode-label').textContent=hardware?'真机控制':'ROS 2 实时反馈';
+ else if(!hardwareTarget())$('mode-label').textContent='浏览器演示';
  $('connection-open').innerHTML='真机连接与状态 <span>↗</span>';
  updateTargetAvailability();
 }
