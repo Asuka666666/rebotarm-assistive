@@ -42,6 +42,10 @@ _hardware_spec.loader.exec_module(_hardware_module)
 _feature_spec = importlib.util.spec_from_file_location('rebotarm_web_features', Path(__file__).with_name('feature_session.py'))
 _feature_module = importlib.util.module_from_spec(_feature_spec)
 _feature_spec.loader.exec_module(_feature_module)
+_assistive_spec = importlib.util.spec_from_file_location('rebotarm_web_assistive', Path(__file__).with_name('assistive_session.py'))
+_assistive_module = importlib.util.module_from_spec(_assistive_spec)
+_assistive_spec.loader.exec_module(_assistive_module)
+AssistiveSession = _assistive_module.AssistiveSession
 
 
 class BridgeError(Exception):
@@ -1043,6 +1047,7 @@ class WebServer(ThreadingHTTPServer):
         self.allowed_origins = {f'http://{host}' for host in self.allowed_hosts} | set(allowed_origins)
         self.rviz = RvizSession(bridge, self.allowed_origins)
         self.features = _feature_module.FeatureSession(bridge)
+        self.assistive = AssistiveSession(bridge, self.allowed_origins)
         if isinstance(bridge,ManagedStudio):
             bridge.prepare_switch = self._prepare_switch
 
@@ -1054,6 +1059,8 @@ class WebServer(ThreadingHTTPServer):
 
     def server_close(self):
         self.stream_stop.set()
+        if hasattr(self, 'assistive'):
+            self.assistive.close()
         if hasattr(self, 'features'):
             self.features.close()
         if hasattr(self, 'rviz'):
@@ -1110,6 +1117,8 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json(self.server.bridge.hardware_state() if isinstance(self.server.bridge,ManagedStudio) else {'available':False,'message':'当前服务未启用本机连接管理。'})
         if path == '/api/features':
             return self._json(self.server.features.state())
+        if path in {'/api/assistive', '/api/assistive/rviz-session'}:
+            return self._json(self.server.assistive.state(credentials=path.endswith('/rviz-session')))
         if path == '/api/features/camera':
             return self._stream_camera()
         if path in {'/api/rviz/status', '/api/rviz/session'}:
@@ -1163,7 +1172,7 @@ class Handler(SimpleHTTPRequestHandler):
         path = urlsplit(self.path).path
         if path in {'/api/features/frame', '/api/features/audio'}:
             return self._feature_binary(path)
-        if path not in {'/api/command', '/api/actions/preview', '/api/features/start', '/api/features/stop', '/api/features/text', '/api/hardware/connect', '/api/hardware/disconnect', '/api/hardware/simulation', '/api/runtime/start', '/api/runtime/stop', '/api/rviz/start', '/api/rviz/stop'}:
+        if path not in {'/api/command', '/api/actions/preview', '/api/features/start', '/api/features/stop', '/api/features/text', '/api/hardware/connect', '/api/hardware/disconnect', '/api/hardware/simulation', '/api/runtime/start', '/api/runtime/stop', '/api/rviz/start', '/api/rviz/stop', '/api/assistive/start', '/api/assistive/stop', '/api/assistive/action', '/api/assistive/prompt'}:
             return self._json({'success': False, 'message': 'Unknown API endpoint'}, 404)
         if self.headers.get('Content-Type', '').split(';')[0] != 'application/json':
             return self._json({'success': False, 'message': 'Content-Type must be application/json'}, 415)
@@ -1172,9 +1181,16 @@ class Handler(SimpleHTTPRequestHandler):
             if length <= 0 or length > 16384:
                 raise BridgeError('JSON body must be between 1 and 16384 bytes', 413)
             payload = json.loads(self.rfile.read(length))
+            if path.startswith('/api/assistive/'):
+                return self._assistive_command(path, payload)
             if path.startswith('/api/hardware/'):
                 if not isinstance(self.server.bridge,ManagedStudio):
                     raise BridgeError('当前服务未启用本机连接管理。',409)
+                if path.endswith('/connect'):
+                    assistive = self.server.assistive.state()
+                    assistive_target = (assistive.get('mode_state') or {}).get('target') or assistive.get('target')
+                    if assistive.get('status') in ('starting', 'running') and assistive_target == 'real':
+                        raise BridgeError('辅助抓杯系统正在占用真机，请先在「辅助抓杯」页切回仿真或停止后再连接。', 409)
                 if not isinstance(payload,dict) or set(payload)-({'device'} if path.endswith('/connect') else set()) or not isinstance(payload.get('device',''),str):
                     raise BridgeError('真机连接只接受列表中的串口设备，不接受其他启动参数。')
                 result=(self.server.bridge.connect_hardware(payload.get('device','')) if path.endswith('/connect') else self.server.bridge.disconnect_hardware() if path.endswith('/disconnect') else self.server.bridge.switch_simulation())
@@ -1230,6 +1246,38 @@ class Handler(SimpleHTTPRequestHandler):
         except Exception as exc:
             self.log_error('Bridge failure: %s', exc)
             return self._json({'success': False, 'message': '本机 ROS 服务暂不可用，请重新连接或重新启动仿真。'}, 502)
+
+    def _assistive_command(self, path, payload):
+        if not isinstance(payload, dict):
+            raise BridgeError('请求体必须为 JSON 对象。')
+        try:
+            if path.endswith('/stop'):
+                if payload != {}:
+                    raise BridgeError('停止接口仅接受空 JSON 对象。')
+                return self._json({'success': True, 'assistive': self.server.assistive.stop()})
+            if path.endswith('/start'):
+                if set(payload) - {'target', 'mode'}:
+                    raise BridgeError('启动辅助抓杯仅接受 target 和 mode 参数。')
+                target = payload.get('target', 'sim')
+                mode = payload.get('mode', 'dual')
+                if not isinstance(target, str) or not isinstance(mode, str):
+                    raise BridgeError('target 和 mode 必须为字符串。')
+                return self._json({'success': True, 'assistive': self.server.assistive.start(target, mode)})
+            if path.endswith('/action'):
+                if set(payload) != {'action'} or not isinstance(payload.get('action'), str):
+                    raise BridgeError('动作接口仅接受 action 名称。')
+                result = self.server.assistive.trigger_action(payload['action'])
+                return self._json(result, 200 if result.get('success') else 409)
+            if path.endswith('/prompt'):
+                if set(payload) != {'text'} or not isinstance(payload.get('text'), str):
+                    raise BridgeError('大模型指令仅接受 text 文本。')
+                result = self.server.assistive.send_prompt(payload['text'])
+                return self._json(result, 200 if result.get('success') else 409)
+            raise BridgeError('未知辅助系统接口。', 404)
+        except ValueError as exc:
+            raise BridgeError(str(exc), 409)
+        except RuntimeError as exc:
+            raise BridgeError(str(exc), 502)
 
     def _feature_binary(self, path):
         try:

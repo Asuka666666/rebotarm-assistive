@@ -16,8 +16,9 @@
       <a href="#workspace" data-nav="workspace" class="active"><i data-icon="cube"></i>工作空间<span class="nav-key">01</span></a>
       <a href="#actions" data-nav="actions"><i data-icon="play"></i>动作实验室<span class="nav-key">02</span></a>
       <a href="#vision" data-nav="vision"><i data-icon="scan"></i>视觉与交互<span class="nav-key">03</span></a>
-      <a href="#hardware" data-nav="hardware"><i data-icon="plug"></i>真机连接<span class="nav-key">04</span></a>
-      <a href="#topology" data-nav="topology"><i data-icon="network"></i>系统拓扑<span class="nav-key">05</span></a>
+      <a href="#assistive" data-nav="assistive"><i data-icon="target"></i>辅助抓杯<span class="nav-key">04</span></a>
+      <a href="#hardware" data-nav="hardware"><i data-icon="plug"></i>真机连接<span class="nav-key">05</span></a>
+      <a href="#topology" data-nav="topology"><i data-icon="network"></i>系统拓扑<span class="nav-key">06</span></a>
       <a href="#logs" data-nav="logs"><i data-icon="terminal"></i>运行日志<span id="log-count" class="count">1</span></a>
     </nav>
     <div class="sidebar-bottom"><div class="connection-card"><span class="status-dot"></span><strong id="sidebar-mode">浏览器演示</strong><p id="sidebar-detail">无需硬件，即刻探索</p><button id="connection-open" class="text-button">配置 ROS 2 连接 <span>↗</span></button></div><a href="#guide" data-nav="guide" class="guide-link"><i data-icon="book"></i> 接入指南 <span>↗</span></a><div class="sidebar-foot"><span class="status-dot"></span> reBot Arm B601 <span>v0.3.0</span></div></div>
@@ -39,7 +40,7 @@
           </section>
           </div><section class="panel control-panel"><div class="panel-heading"><div><h2>关节控制</h2><p id="control-description">拖动设目标，松开后按速度移动</p></div><span class="tiny-badge">RAD → DEG</span></div><div class="control-tabs"><button class="selected" id="joint-tab">关节空间</button><button id="pose-tab">末端状态</button></div><div id="joint-controls"></div><div id="pose-panel" hidden><p class="secondary-text">由项目 URDF 正运动学计算。坐标系 base_link，单位 mm。</p><div class="pose-grid" id="pose-values"></div><p class="secondary-text">演示姿态不包含碰撞检测或逆运动学规划。MoveIt 规划在本地 ROS 2 中运行。</p></div><div class="gripper-control"><div class="joint-label"><span><i data-icon="grip"></i>夹爪开度</span><b><output id="gripper-value">45</output><small>mm</small></b></div><input id="gripper" aria-label="夹爪开度" type="range" min="0" max="90" step="1" value="45"><div class="range-labels"><span>闭合</span><span>张开</span></div></div><div class="speed-row"><label for="motion-speed">关节速度上限</label><select id="motion-speed"><option value="0.1">0.1 rad/s · 缓慢</option><option value="0.3" selected>0.3 rad/s · 标准</option><option value="0.5">0.5 rad/s · 快速</option></select></div><p class="auto-duration-note">运动时间自动计算 · 平滑加减速</p><button class="button button-green execute-button" id="execute" hidden><i data-icon="play"></i><span>运行演示</span><span class="keycap">↵</span></button><div class="control-secondary"><button class="button" id="home"><i data-icon="home"></i>安全回位</button><button class="button" id="enable"><i data-icon="power"></i>使能控制</button></div><div class="control-note"><span class="status-dot"></span><span id="control-note-text">松开滑块后自动移动 · 当前为浏览器演示</span></div></section>
         </div>
-        <section class="quick-section"><div class="speed-row"><label for="workspace-action-speed">动作速度倍率</label><select id="workspace-action-speed"><option value="0.25">0.25×</option><option value="0.5">0.50×</option><option value="0.75">0.75×</option><option value="1" selected>1.00× · 命令行原速</option></select></div><div class="section-title"><h2>探索更多能力 <span>从一个动作开始</span></h2><a href="#actions">全部功能 <span>↗</span></a></div><div class="quick-grid"><button class="feature-card" data-demo="greeting"><span class="feature-icon mint" data-icon="wave"></span><div><strong>打个招呼</strong><p>三位置点头 · 执行动作</p></div><span class="feature-arrow">↗</span></button><button class="feature-card" data-demo="dance"><span class="feature-icon peach" data-icon="music"></span><div><strong>舞蹈演示</strong><p>原版街舞与滑步 · 执行动作</p></div><span class="feature-arrow">↗</span></button><button class="feature-card" data-demo="circle"><span class="feature-icon lavender" data-icon="route"></span><div><strong>画圆动作</strong><p>原版 paper_circle · 执行动作</p></div><span class="feature-arrow">↗</span></button><a class="feature-card" href="#vision"><span class="feature-icon sand" data-icon="scan"></span><div><strong>视觉交互</strong><p>手势动作 · 手掌跟随</p></div><span class="feature-arrow">↗</span></a></div></section>
+        <section class="quick-section"><div class="speed-row"><label for="workspace-action-speed">动作速度倍率</label><select id="workspace-action-speed"><option value="0.25">0.25×</option><option value="0.5">0.50×</option><option value="0.75">0.75×</option><option value="1" selected>1.00× · 命令行原速</option></select></div><div class="section-title"><h2>探索更多能力 <span>从一个动作开始</span></h2><a href="#actions">全部功能 <span>↗</span></a></div><div class="quick-grid"><button class="feature-card" data-demo="greeting"><span class="feature-icon mint" data-icon="wave"></span><div><strong>打个招呼</strong><p>三位置点头 · 执行动作</p></div><span class="feature-arrow">↗</span></button><button class="feature-card" data-demo="dance"><span class="feature-icon peach" data-icon="music"></span><div><strong>舞蹈演示</strong><p>原版街舞与滑步 · 执行动作</p></div><span class="feature-arrow">↗</span></button><button class="feature-card" data-demo="circle"><span class="feature-icon lavender" data-icon="route"></span><div><strong>画圆动作</strong><p>原版 paper_circle · 执行动作</p></div><span class="feature-arrow">↗</span></button><a class="feature-card" href="#assistive"><span class="feature-icon mint" data-icon="target"></span><div><strong>辅助抓杯与大模型</strong><p>MuJoCo 倒水 · Ollama 控制</p></div><span class="feature-arrow">↗</span></a><a class="feature-card" href="#vision"><span class="feature-icon sand" data-icon="scan"></span><div><strong>视觉交互</strong><p>手势动作 · 手掌跟随</p></div><span class="feature-arrow">↗</span></a></div></section>
         <section class="panel activity-panel"><div class="activity-title"><h2><i data-icon="terminal"></i>工作空间动态</h2><span id="activity-time" class="mono">LIVE LOG</span><a href="#logs">查看日志 ↗</a></div><div id="activity-lines"></div></section>
       </section>
       <section id="page-actions" class="page"><div class="info-banner"><i data-icon="info"></i><span id="action-mode-note">网页预览、ROS 仿真与真机共用原项目动作和轨迹。1.00× 对应命令行默认速度；速度倍率同步缩放舞步、停顿和夹爪节奏。</span></div><div class="speed-row"><label for="action-speed">动作速度倍率</label><select id="action-speed"><option value="0.25">0.25× · 四分之一速度</option><option value="0.5">0.50× · 半速</option><option value="0.75">0.75× · 放慢</option><option value="1" selected>1.00× · 命令行原速</option></select></div><p class="auto-duration-note">同步应用于舞蹈、问候与手势动作 · 只缩放时间，保留完整动作</p><div id="action-grid" class="action-grid"></div></section>
@@ -55,6 +56,98 @@
         <div class="speed-row"><label for="feature-speed">手势、语音与文字动作倍率</label><select id="feature-speed"><option value="0.25">0.25×</option><option value="0.5">0.50×</option><option value="0.75">0.75×</option><option value="1" selected>1.00× · 原速</option></select><span class="secondary-text">开启功能时应用；手掌跟随保持原项目参数</span></div><div class="module-grid feature-options" id="vision-modules"></div>
         <div class="vision-input-grid"><section class="panel feature-input"><h2>本地语音指令</h2><p id="voice-feedback">先开启“本地 Whisper 语音”，再点击录音。支持出拳、画八字、画爱心、画圆。</p><button class="button button-dark" id="voice-record" disabled>说一句话 · 最长 8 秒</button><button class="button" id="voice-record-stop" hidden>结束录音</button></section>
         <section class="panel feature-input"><h2>文字指令与 MCP</h2><p id="agent-feedback">开启后，可直接输入动作指令；本地 MCP 提供项目的状态查询工具。</p><form id="feature-text-form"><input id="feature-text" aria-label="文字动作指令" maxlength="200" placeholder="例如：画爱心" disabled><button class="button button-dark" id="feature-text-send" disabled>执行</button></form></section></div>
+      </section>
+      <section id="page-assistive" class="page" aria-label="辅助抓杯与大模型">
+        <section class="panel assistive-bar">
+          <div class="assistive-bar-info">
+            <span class="tiny-badge">REBOTARM-ASSISTIVE</span>
+            <h2>抓杯递水、双杯倒水与本地大模型控制</h2>
+            <p>运行独立 MuJoCo + MoveIt 2 + RViz 2 辅助服务项目（ROS 域 205），支持仿真/真机同窗口切换与 Ollama 自然语言指令。</p>
+          </div>
+          <div class="assistive-bar-controls">
+            <select id="assistive-launch-mode" aria-label="启动模式">
+              <option value="sim:dual" selected>纯仿真 · MuJoCo + MoveIt 2 + RViz</option>
+              <option value="real:dual">真机优先 · 双相机（无硬件自动回退仿真）</option>
+              <option value="real:overhead">真机优先 · 纯顶视单相机</option>
+            </select>
+            <button id="assistive-start" class="button button-dark"><i data-icon="play"></i>启动辅助系统</button>
+            <button id="assistive-stop" class="button" disabled><i data-icon="stop"></i>停止系统</button>
+          </div>
+        </section>
+        <div class="stats-row assistive-stats">
+          <article class="stat"><span class="stat-icon" data-icon="activity"></span><div><small>运行状态</small><strong id="assistive-stat-status">未启动</strong></div><span id="assistive-rviz-badge" class="tiny-badge">待启动</span></article>
+          <article class="stat"><span class="stat-icon" data-icon="cube"></span><div><small>当前模式</small><strong id="assistive-stat-target">待启动</strong></div><span class="stat-aside">B601 DM</span></article>
+          <article class="stat"><span class="stat-icon" data-icon="target"></span><div><small>任务阶段</small><strong id="assistive-stat-phase">—</strong></div><span class="stat-aside">MOVEIT</span></article>
+          <article class="stat"><span class="stat-icon" data-icon="code"></span><div><small>本地大模型</small><strong id="assistive-stat-llm">未运行</strong></div><span class="stat-aside">OLLAMA</span></article>
+        </div>
+        <div class="assistive-workbench">
+          <section class="panel viewer-panel assistive-viewer-panel">
+            <div class="panel-heading">
+              <div><h2><span class="green-square"></span>辅助抓杯原生 RViz 2</h2><p>内嵌完整 MuJoCo 场景、3D 假人、双杯视觉及左侧 Arm Safety 控制面板（可直接鼠标点击操作）</p></div>
+              <span class="tiny-badge">1620 × 900</span>
+            </div>
+            <div id="assistive-rviz-surface" class="assistive-rviz-surface">
+              <iframe id="assistive-rviz-frame" title="辅助抓杯原生 RViz 界面" hidden allow="fullscreen"></iframe>
+              <div id="assistive-rviz-placeholder" class="assistive-rviz-placeholder">
+                <span class="loading-ring" hidden></span>
+                <strong id="assistive-rviz-message">点击上方「启动辅助系统」运行项目</strong>
+                <p id="assistive-rviz-detail">将在此嵌入原生 RViz 2 窗口（含抓杯、嘴边递水、双杯倒水、两级扫描与 Ollama 大模型面板）。</p>
+              </div>
+            </div>
+            <div class="assistive-rviz-toolbar">
+              <span>可在 RViz 中直接操作相机、拖拽杯子/托盘及使用左侧辅助控制面板</span>
+              <div class="button-group">
+                <button class="button" id="assistive-rviz-reconnect">重新连接</button>
+                <button class="button" id="assistive-rviz-fullscreen">全屏</button>
+                <a class="button" href="assistive-rviz.html" target="_blank" rel="noopener">独立窗口 ↗</a>
+              </div>
+            </div>
+          </section>
+          <div class="assistive-side">
+            <section class="panel assistive-card">
+              <div class="panel-heading"><div><h2>本地大模型自然语言控制</h2><p>通过本地 Ollama 规划原子动作序列并安全执行</p></div><span class="tiny-badge">QWEN3</span></div>
+              <div class="assistive-card-body">
+                <form id="assistive-llm-form" class="assistive-llm-form">
+                  <input id="assistive-llm-input" type="text" maxlength="300" placeholder="例如：把杯子递到嘴边 / 杯A倒给杯B / 交换两杯位置" disabled>
+                  <button id="assistive-llm-send" type="submit" class="button button-dark" disabled>发送</button>
+                  <button id="assistive-llm-cancel" type="button" class="button assistive-danger" hidden disabled>中止</button>
+                </form>
+                <div class="assistive-chips">
+                  <button type="button" class="chip-button" data-assistive-prompt="把杯子递到嘴边" disabled>把杯子递到嘴边</button>
+                  <button type="button" class="chip-button" data-assistive-prompt="把杯A的水倒进杯B" disabled>杯A倒给杯B</button>
+                  <button type="button" class="chip-button" data-assistive-prompt="交换两杯位置" disabled>交换两杯位置</button>
+                  <button type="button" class="chip-button" data-assistive-prompt="把杯子往左移5厘米" disabled>往左移5cm</button>
+                  <button type="button" class="chip-button" data-assistive-prompt="安全回位" disabled>安全回位</button>
+                </div>
+                <p id="assistive-llm-feedback" class="assistive-feedback" role="status">启动辅助系统后，可直接输入中文/英文自然语言控制机械臂（基于本地 Ollama）。</p>
+              </div>
+            </section>
+            <section class="panel assistive-card">
+              <div class="panel-heading"><div><h2>快捷任务与模式切换</h2><p>直接调用 /cup_transfer/* ROS 2 服务</p></div><span class="tiny-badge">SERVICES</span></div>
+              <div class="assistive-card-body">
+                <div class="assistive-action-grid">
+                  <button type="button" class="button button-green" data-assistive-action="replay" disabled>抓杯搬运</button>
+                  <button type="button" class="button button-dark" data-assistive-action="serve_to_mouth" disabled>送至嘴边</button>
+                  <button type="button" class="button" data-assistive-action="retract_from_mouth" disabled>嘴边收回</button>
+                  <button type="button" class="button" data-assistive-action="pour_ab" disabled>倒水 A → B</button>
+                  <button type="button" class="button" data-assistive-action="pour_ba" disabled>倒水 B → A</button>
+                  <button type="button" class="button" data-assistive-action="randomize_scene" disabled>随机摆杯</button>
+                  <button type="button" class="button" data-assistive-action="home" disabled>安全回位</button>
+                  <button type="button" class="button" data-assistive-action="switch_simulation" disabled>切回仿真</button>
+                  <button type="button" class="button" data-assistive-action="connect_hardware_dual" disabled>切双相机真机</button>
+                  <button type="button" class="button" data-assistive-action="connect_hardware_overhead" disabled>切顶视真机</button>
+                  <button type="button" class="button assistive-danger" data-assistive-action="safety_stop" disabled>软件急停</button>
+                  <button type="button" class="button" data-assistive-action="safety_release" disabled>解除急停</button>
+                </div>
+                <p id="assistive-action-feedback" class="assistive-feedback" role="status">等待启动辅助抓杯系统。</p>
+              </div>
+            </section>
+            <details class="panel assistive-logs-panel">
+              <summary>查看辅助系统实时日志</summary>
+              <pre id="assistive-logs" class="mono">尚无运行日志。</pre>
+            </details>
+          </div>
+        </div>
       </section>
       <section id="page-hardware" class="page">
         <section class="panel hardware-connect-panel"><div class="panel-heading"><div><h2 id="hardware-summary">真机未连接</h2><p id="hardware-message">正在读取本机设备状态…</p></div><span class="tiny-badge">B601 · DM</span></div>
@@ -77,5 +170,6 @@
   <dialog id="connection-dialog"><form id="connection-form"><div class="dialog-heading"><span class="feature-icon mint" data-icon="plug"></span><button type="button" id="connection-close" class="icon-button" aria-label="关闭">✕</button></div><h2>连接本地 ROS 2</h2><p>本地桥接同时提供网页和 API。推荐从本地地址打开控制台，直接使用同源连接。</p><label for="bridge-url">桥接服务地址</label><input id="bridge-url" type="url" placeholder="http://127.0.0.1:8088" required><div class="connection-help">启动命令 <button type="button" class="copy-command" data-copy="/usr/bin/python3 web/server.py --ros">复制</button><code>/usr/bin/python3 web/server.py --ros</code><small>默认只读。运动控制需启动时增加 --allow-motion。网页和 RViz 均在本机运行，无需在线服务。</small></div><label class="check-label"><input type="checkbox" id="prefer-same-origin" checked>使用当前页面同源 API（本地启动时推荐）</label><div id="connection-result" role="status"></div><div class="dialog-actions"><button type="button" id="disconnect" class="button">返回演示</button><button type="submit" id="connection-submit" class="button button-dark">测试并连接</button></div></form></dialog>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
   <script type="module" src="boot.js?v=20261117-manual-6"></script>
+  <script type="module" src="assistive.js"></script>
 </body>
 </html>
