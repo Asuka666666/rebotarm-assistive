@@ -1,0 +1,41 @@
+Panels:
+  - Class: rviz_common/Displays
+    Name: Displays
+Visualization Manager:
+  Class: ""
+  Displays:
+    - Class: rviz_default_plugins/Grid
+      Name: Grid
+      Enabled: true
+      Cell Size: 0.1
+      Plane Cell Count: 14
+      Color: 110; 130; 150
+    - Class: rviz_default_plugins/RobotModel
+      Name: B601 - Leader preview only
+      Enabled: true
+      Description Source: Topic
+      Description Topic:
+        Value: /robot_description
+        Durability Policy: Transient Local
+        Reliability Policy: Reliable
+        History Policy: Keep Last
+        Depth: 1
+      Visual Enabled: true
+  Enabled: true
+  Global Options:
+    Fixed Frame: base_link
+    Background Color: 45; 53; 65
+    Frame Rate: 30
+  Tools:
+    - Class: rviz_default_plugins/MoveCamera
+  Views:
+    Current:
+      Class: rviz_default_plugins/Orbit
+      Distance: 1.3
+      Focal Point: {X: 0.16, Y: 0, Z: 0.2}
+      Pitch: 0.42
+      Yaw: 5.1
+      Target Frame: base_link
+Window Geometry:
+  Height: 780
+  Width: 1100
